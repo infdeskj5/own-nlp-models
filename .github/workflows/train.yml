@@ -1,0 +1,142 @@
+name: Train, export and release
+
+# smoke: 1,500 pieces per source, a few minutes, exports and scores, no release. Run it after code changes.
+# full:  trains for up to 5 hours per run. If training is not finished, the run saves a checkpoint and starts
+#        the next run itself (same commit, same settings), up to max_rounds. The run that finishes training
+#        exports to ONNX, scores the model and publishes a GitHub release.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [smoke, full]
+        default: smoke
+      encoder:
+        description: "Hugging Face encoder (hfl/rbt6 = own-g2p v5's; hfl/rbt3 smaller)"
+        default: "hfl/rbt6"
+      revision:
+        description: "Encoder revision (commit)"
+        default: "460e5cea82f393f75495db07da8055a957b53a2c"
+      epochs:
+        default: "2"
+      use:
+        description: "Sources: pku,msr,ud,msra"
+        default: "pku,msr,ud,msra"
+      repeat:
+        description: "Sources seen several times per epoch"
+        default: "ud=3"
+      release_tag:
+        default: "own-nlp-v1"
+      max_rounds:
+        description: "Runs at most (each up to ~5h30)"
+        default: "4"
+      resume_run:
+        description: "Internal: run id whose checkpoint to continue (empty = start)"
+        default: ""
+      round:
+        description: "Internal: round number"
+        default: "1"
+      commit:
+        description: "Internal: commit to train (empty = this run's)"
+        default: ""
+
+run-name: "${{ inputs.mode }} ${{ inputs.release_tag }} round ${{ inputs.round }}"
+
+permissions:
+  contents: write
+  actions: write
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: train-${{ inputs.mode }}-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      COMMIT: ${{ inputs.commit || github.sha }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-train.txt
+      - name: Install
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
+          python -m pip install -r requirements-train.txt
+          lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2
+      - uses: actions/cache@v4
+        with:
+          path: build/sources
+          key: sources-v1
+      - name: Build the data
+        run: python -m onlp.prepare --use "${{ inputs.use }}" && cat build/data/stats.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Load the checkpoint of run ${{ inputs.resume_run }}
+        if: inputs.resume_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: checkpoint
+          path: build/train
+          run-id: ${{ inputs.resume_run }}
+          github-token: ${{ github.token }}
+      - name: Train (smoke)
+        if: inputs.mode == 'smoke'
+        run: python -m onlp.train --encoder "${{ inputs.encoder }}" --revision "${{ inputs.revision }}" --repeat "${{ inputs.repeat }}" --limit 1500 --epochs 1 --eval-every 60
+      - name: Train (round ${{ inputs.round }})
+        if: inputs.mode == 'full'
+        run: python -m onlp.train --encoder "${{ inputs.encoder }}" --revision "${{ inputs.revision }}" --repeat "${{ inputs.repeat }}" --epochs "${{ inputs.epochs }}" --minutes 300
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'full'
+        with:
+          name: checkpoint
+          path: build/train
+          compression-level: 0
+          retention-days: 7
+      - name: Start the next round
+        if: inputs.mode == 'full' && hashFiles('build/train/done') == ''
+        run: |
+          next=$(( ${{ inputs.round }} + 1 ))
+          if [ "$next" -gt "${{ inputs.max_rounds }}" ]; then
+            echo "::warning::training not finished after ${{ inputs.max_rounds }} rounds; exporting the best checkpoint anyway"
+            echo "EXPORT=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          gh workflow run train.yml --ref "${{ github.ref_name }}" -f mode=full -f encoder="${{ inputs.encoder }}" \
+            -f revision="${{ inputs.revision }}" -f epochs="${{ inputs.epochs }}" -f use="${{ inputs.use }}" \
+            -f repeat="${{ inputs.repeat }}" -f release_tag="${{ inputs.release_tag }}" -f max_rounds="${{ inputs.max_rounds }}" \
+            -f resume_run="${{ github.run_id }}" -f round="$next" -f commit="$COMMIT"
+          echo "Round $next started." >> "$GITHUB_STEP_SUMMARY"
+      - name: Export and score
+        if: inputs.mode == 'smoke' || hashFiles('build/train/done') != '' || env.EXPORT == '1'
+        run: python -m onlp.export ${{ inputs.mode == 'smoke' && '--limit 200' || '' }}
+      - name: Report
+        if: inputs.mode == 'smoke' || hashFiles('build/train/done') != '' || env.EXPORT == '1'
+        run: cat build/release/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'smoke'
+        with:
+          name: smoke-pack
+          path: build/release
+          retention-days: 3
+      - name: Publish release ${{ inputs.release_tag }}
+        if: inputs.mode == 'full' && (hashFiles('build/train/done') != '' || env.EXPORT == '1')
+        run: |
+          tag="${{ inputs.release_tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" build/release/*.zip build/release/report.md --clobber
+            gh release edit "$tag" --notes-file build/release/report.md
+          else
+            gh release create "$tag" build/release/*.zip build/release/report.md --target "$COMMIT" \
+              --title "own-nlp ${{ inputs.encoder }} ($tag)" --notes-file build/release/report.md
+          fi
