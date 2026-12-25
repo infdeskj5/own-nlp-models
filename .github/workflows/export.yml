@@ -1,0 +1,69 @@
+name: Export a checkpoint
+
+# Exports, scores and (optionally) publishes the checkpoint artifact of any train.yml run with the current
+# code: use it when a training finished but its export failed, or to re-score with new evaluation code.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "train.yml run whose 'checkpoint' artifact to export"
+        required: true
+      release_tag:
+        description: "Release to publish to (empty = no release, artifact only)"
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-train.txt
+      - name: Install
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
+          python -m pip install -r requirements-train.txt
+      - uses: actions/cache@v4
+        with:
+          path: build/sources
+          key: sources-v1
+      - name: Build the data
+        run: python -m onlp.prepare
+      - uses: actions/download-artifact@v4
+        with:
+          name: checkpoint
+          path: build/train
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Export and score
+        run: python -m onlp.export && cat build/release/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pack
+          path: build/release
+          retention-days: 30
+      - name: Publish release ${{ inputs.release_tag }}
+        if: inputs.release_tag != ''
+        run: |
+          tag="${{ inputs.release_tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" build/release/*.zip build/release/report.md --clobber
+            gh release edit "$tag" --notes-file build/release/report.md
+          else
+            gh release create "$tag" build/release/*.zip build/release/report.md --title "own-nlp ($tag)" --notes-file build/release/report.md
+          fi

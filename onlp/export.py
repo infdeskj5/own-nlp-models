@@ -117,7 +117,9 @@ def main():
             n += len(x[t])
         agreement[t] = same / max(1, n)
     log("int8 vs fp32, same tag:", {t: f"{v:.4%}" for t, v in agreement.items()})
-    assert min(agreement.values()) > 0.995, "int8 model disagrees with fp32: broken quantization"
+    int8_ok = min(agreement.values()) > 0.995
+    if not int8_ok:  # reported, not fatal: a long training must still publish its fp32 model
+        log("WARNING: int8 disagrees with fp32 on more than 0.5% of the tags of some head")
 
     results = {}
     for name, an in (("own-nlp fp32", f32), ("own-nlp int8", i8)):
@@ -129,7 +131,7 @@ def main():
         "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "commit": os.environ.get("GITHUB_SHA"), "encoder": f"{config['encoder']}@{config['revision']}",
         "tasks": config["tasks"], "vocabulary": config["vocab_size"], "finished_training": finished,
-        "int8_agreement": agreement, "dev_history": history, "scores": results,
+        "int8_agreement": agreement, "int8_ok": int8_ok, "dev_history": history, "scores": results,
     }
     (pack / "README.md").write_text(PACK_README, encoding="utf-8")
     (pack / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -148,7 +150,8 @@ def main():
           f"- `own-nlp-int8.zip`: {size(out / 'own-nlp-int8.zip')} (model {size(pack / 'model.int8.onnx')})",
           f"- `own-nlp-fp32.zip`: {size(out / 'own-nlp-fp32.zip')} (model {size(pack / 'model.onnx')})",
           f"- training finished: {finished}; last dev evaluation: {last}",
-          "- int8 vs fp32, same tag: " + ", ".join(f"{t} {100 * v:.2f}%" for t, v in agreement.items()), "",
+          "- int8 vs fp32, same tag: " + ", ".join(f"{t} {100 * v:.2f}%" for t, v in agreement.items())
+          + ("" if int8_ok else " (**below 99.5% for some head: prefer fp32**)"), "",
           "## Test results", "", markdown(results)]
     report = "\n".join(md)
     (out / "report.md").write_text(report, encoding="utf-8")
