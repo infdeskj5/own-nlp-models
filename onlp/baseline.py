@@ -26,19 +26,25 @@ def field(o, name):
     return getattr(o, name) if hasattr(o, name) else o[name]
 
 
-def char_span(words, ent):
-    """LTP entity (tag, text, start, end) with word indices -> (start, end) in characters."""
-    text, s, e = ent[1], int(ent[2]), int(ent[3])
-    offs, at = [], 0
-    for w in words:
-        offs.append(at)
-        at += len(w)
+def char_span(words, ent, cursor=0):
+    """
+    LTP entity -> (start, end) in characters. Neural models give (tag, text, start word, end word); the legacy
+    model gives (tag, text) only, which is then looked up in the sentence from `cursor` on (entities come in
+    order).
+    """
+    text = ent[1]
     joined = "".join(words)
-    for a, b in ((s, e + 1), (s, e)):  # end inclusive, then exclusive
-        if 0 <= a < b <= len(words) and "".join(words[a:b]) == text:
-            return offs[a], offs[a] + len(text)
-    k = joined.find(text)
-    return (k, k + len(text)) if k >= 0 else None
+    if len(ent) >= 4:
+        s, e = int(ent[2]), int(ent[3])
+        offs, at = [], 0
+        for w in words:
+            offs.append(at)
+            at += len(w)
+        for a, b in ((s, e + 1), (s, e)):  # end inclusive, then exclusive
+            if 0 <= a < b <= len(words) and "".join(words[a:b]) == text:
+                return offs[a], offs[a] + len(text)
+    k = joined.find(text, cursor)
+    return (k, k + len(text)) if k >= 0 and text else None
 
 
 def run(ltp, texts, want_ner, batch=32):
@@ -57,11 +63,13 @@ def run(ltp, texts, want_ner, batch=32):
         ner = field(o, "ner") if want_ner else [[] for _ in part]
         for (k, a, _), ws, es in zip(part, cws, ner):
             words[k] += list(ws)
+            cursor = 0
             for e in es:
                 t = TYPES.get(e[0])
-                sp = char_span(list(ws), e)
+                sp = char_span(list(ws), e, cursor)
                 if t and sp:
                     ents[k].append([a + sp[0], a + sp[1], t])
+                    cursor = sp[1]
     return words, ents
 
 
