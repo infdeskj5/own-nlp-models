@@ -11,6 +11,13 @@ on:
       publish_fp16:
         type: boolean
         default: true
+      variants:
+        description: "int8 variants of onlp/quant.py, separated by ; (empty = all)"
+        default: ""
+      layers:
+        description: "Also quantize one layer at a time"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -49,7 +56,7 @@ jobs:
           gh release download "${{ inputs.release_tag }}" --pattern own-nlp-fp32.zip --dir build
           unzip -q build/own-nlp-fp32.zip -d build/pack && ls -la build/pack
       - name: Compare
-        run: python -m onlp.quant build/pack && cat build/quant/report.md >> "$GITHUB_STEP_SUMMARY"
+        run: python -m onlp.quant build/pack --variants "${{ inputs.variants }}" ${{ inputs.layers && ' ' || '--no-layers' }} && cat build/quant/report.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

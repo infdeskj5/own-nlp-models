@@ -41,6 +41,9 @@ VARIANTS = {
     "int8 const-B, 8-bit": dict(per_channel=True, reduce_range=False, const_b_only=True),
     "int8 const-B, per tensor": dict(per_channel=False, reduce_range=True, const_b_only=True),
     "int8 const-B, MatMul only": dict(per_channel=True, reduce_range=True, const_b_only=True, op_types=["MatMul"]),
+    "int8 layer 0 fp32": dict(per_channel=True, reduce_range=True, const_b_only=False, keep_layers=[0]),
+    "int8 layers 0-1 fp32": dict(per_channel=True, reduce_range=True, const_b_only=False, keep_layers=[0, 1]),
+    "int8 layers 0-2 fp32": dict(per_channel=True, reduce_range=True, const_b_only=False, keep_layers=[0, 1, 2]),
 }
 
 
@@ -75,7 +78,20 @@ def head_nodes(names, tasks):
     return [n for n in names if any(n.startswith(f"/{t}/") or f"/heads/{t}/" in n for t in tasks)]
 
 
-def quantize(src, dst, per_channel, reduce_range, const_b_only, exclude, only=None, op_types=None):
+def layer_of(name):
+    """'layer.3' for a node of encoder layer 3, else 'other'."""
+    return next((p for p in name.split("/") if p.startswith("layer.")), "other")
+
+
+def int8_exclusions(path, tasks, keep_layers=()):
+    """MatMul/Gemm nodes to leave in fp32: the heads and every node of the encoder layers in keep_layers."""
+    names = matmuls(path)
+    heads = head_nodes(names, tasks) or names[-len(tasks):]
+    keep = {f"layer.{k}" for k in keep_layers}
+    return heads + [n for n in names if n not in heads and layer_of(n) in keep]
+
+
+def quantize(src, dst, per_channel, reduce_range, const_b_only, exclude, only=None, op_types=None, keep_layers=()):
     """Dynamic int8; op_types None = onnxruntime's default list (MatMul, Gather, Attention, ...)."""
     from onnxruntime.quantization import QuantType, quantize_dynamic
     quantize_dynamic(str(src), str(dst), weight_type=QuantType.QInt8, per_channel=per_channel,
@@ -139,6 +155,7 @@ def main():
     ap.add_argument("--test-limit", type=int, default=0, help="test sentences per set (0 = all)")
     ap.add_argument("--layer-variant", default="int8 const-B only")
     ap.add_argument("--no-layers", action="store_true")
+    ap.add_argument("--variants", default="", help="names of VARIANTS to build, separated by ; (empty = all)")
     a = ap.parse_args()
     pack, out = Path(a.pack), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -152,20 +169,20 @@ def main():
     heads = head_nodes(names, tasks) or names[-len(tasks):]
     log(f"{len(names)} MatMul/Gemm, heads kept fp32: {heads}")
 
+    chosen = [v.strip() for v in a.variants.split(";") if v.strip()] or list(VARIANTS)
+    variants = {k: VARIANTS[k] for k in chosen}
     models = {"fp16": "model.fp16.onnx"}
     to_fp16(src, pack / models["fp16"])
-    for k, (name, cfg) in enumerate(VARIANTS.items()):
+    for k, (name, cfg) in enumerate(variants.items()):
         models[name] = f"model.int8.v{k}.onnx"
-        quantize(src, pack / models[name], exclude=heads, **cfg)
+        quantize(src, pack / models[name], exclude=int8_exclusions(src, tasks, cfg.get("keep_layers", ())), **cfg)
     layers = {}
     if not a.no_layers:
         cfg = VARIANTS[a.layer_variant]
         for n in names:
             if n in heads:
                 continue
-            part = n.split("/")
-            layer = next((p for p in part if p.startswith("layer.")), "other")
-            layers.setdefault(layer, []).append(n)
+            layers.setdefault(layer_of(n), []).append(n)
         for layer, nodes in sorted(layers.items()):
             models[f"only {layer}"] = f"model.int8.{layer}.onnx"
             quantize(src, pack / models[f"only {layer}"], exclude=heads, only=nodes, **cfg)
@@ -186,7 +203,7 @@ def main():
         log(name, f"{times[name]:.0f}s", json.dumps({t: round(v["same tag %"], 2) for t, v in results["vs fp32"][name].items()}))
     results["dev seconds"] = times
 
-    for name in ["fp32", "fp16"] + list(VARIANTS):
+    for name in ["fp32", "fp16"] + list(variants):
         f = "model.onnx" if name == "fp32" else models[name]
         results["tests"][name] = score(Analyzer(pack, f, threads), a.data, a.test_limit)
         log("tests", name, "done")
@@ -206,7 +223,7 @@ def main():
     md += ["", f"fp32: {results['sizes MB']['fp32']:.1f} MB, dev time {times['fp32']:.0f} s.", "",
            "## Where int8 differs: confident (fp32 top probability >= 0.9) vs unsure characters", "",
            "| model | head | confident chars % | same tag, confident % | same tag, unsure % |", "|---|---|---|---|---|"]
-    for name in VARIANTS:
+    for name in variants:
         for t in tasks:
             r = results["vs fp32"][name][t]
             md.append(f"| {name} | {t} | {r['confident chars %']:.1f} | {r['same tag, confident %']:.2f} | {r['same tag, unsure %']:.2f} |")
