@@ -1,0 +1,63 @@
+name: fp16 and int8 check
+
+# Builds model.fp16.onnx and several int8 variants from a release's fp32 model and compares each with fp32,
+# head by head, on an x86 runner (no VNNI) and an ARM runner (the kind of CPU phones have): onlp/quant.py.
+# The x86 job adds own-nlp-fp16.zip to the release when fp16 agrees with fp32 on >= 99.9% of every head.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        default: "own-nlp-v1"
+      publish_fp16:
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install onnx==1.18.0 onnxruntime==1.22.0 numpy==2.2.6 pyarrow==21.0.0
+          lscpu | grep -E 'Model name|^CPU\(s\)|Architecture'
+      - uses: actions/cache@v4
+        with:
+          path: build/sources
+          key: sources-v1
+      - name: Build the data
+        run: python -m onlp.prepare
+      - name: Download the fp32 pack of ${{ inputs.release_tag }}
+        run: |
+          gh release download "${{ inputs.release_tag }}" --pattern own-nlp-fp32.zip --dir build
+          unzip -q build/own-nlp-fp32.zip -d build/pack && ls -la build/pack
+      - name: Compare
+        run: python -m onlp.quant build/pack && cat build/quant/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quant-${{ matrix.runner }}
+          path: |
+            build/quant/report.md
+            build/quant/results.json
+          retention-days: 90
+      - name: Add own-nlp-fp16.zip to ${{ inputs.release_tag }}
+        if: inputs.publish_fp16 && matrix.runner == 'ubuntu-24.04'
+        run: gh release upload "${{ inputs.release_tag }}" build/quant/own-nlp-fp16.zip --clobber
