@@ -192,7 +192,7 @@ def main():
         log("tests", name, "done")
 
     # report
-    md = [f"# fp16 and int8 against fp32", "", f"CPU: {cpu}. Dev pieces compared: {len(texts)}.", "",
+    md = ["# fp16 and int8 against fp32", "", f"CPU: {cpu}. Dev pieces compared: {len(texts)}.", "",
           "## Same top tag as fp32, % of characters (after decoding in brackets: words/entities F1 or word tags)", "",
           "| model | MB | dev time s | " + " | ".join(tasks) + " |", "|---" * (len(tasks) + 3) + "|"]
     for name in models:
