@@ -11,6 +11,9 @@ on:
       release_tag:
         description: "Release to publish to (empty = no release, artifact only)"
         default: ""
+      int8_keep_layers:
+        description: "Encoder layers left fp32 in the int8 model (onlp/quant.py: layer 0 is the most sensitive)"
+        default: "0"
 
 permissions:
   contents: write
@@ -51,7 +54,7 @@ jobs:
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
       - name: Export and score
-        run: python -m onlp.export && cat build/release/report.md >> "$GITHUB_STEP_SUMMARY"
+        run: python -m onlp.export --int8-keep-layers "${{ inputs.int8_keep_layers }}" && cat build/release/report.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: pack

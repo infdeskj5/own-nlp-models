@@ -27,6 +27,9 @@ on:
         default: "ud=3"
       release_tag:
         default: "own-nlp-v1"
+      int8_keep_layers:
+        description: "Encoder layers left fp32 in the int8 model (onlp/quant.py: layer 0 is the most sensitive)"
+        default: "0"
       max_rounds:
         description: "Runs at most (each up to ~5h30)"
         default: "4"
@@ -114,12 +117,12 @@ jobs:
           fi
           gh workflow run train.yml --ref "${{ github.ref_name }}" -f mode=full -f encoder="${{ inputs.encoder }}" \
             -f revision="${{ inputs.revision }}" -f epochs="${{ inputs.epochs }}" -f use="${{ inputs.use }}" \
-            -f repeat="${{ inputs.repeat }}" -f release_tag="${{ inputs.release_tag }}" -f max_rounds="${{ inputs.max_rounds }}" \
+            -f repeat="${{ inputs.repeat }}" -f release_tag="${{ inputs.release_tag }}" -f int8_keep_layers="${{ inputs.int8_keep_layers }}" -f max_rounds="${{ inputs.max_rounds }}" \
             -f resume_run="${{ github.run_id }}" -f round="$next" -f commit="$COMMIT"
           echo "Round $next started." >> "$GITHUB_STEP_SUMMARY"
       - name: Export and score
         if: inputs.mode == 'smoke' || hashFiles('build/train/done') != '' || env.EXPORT == '1'
-        run: python -m onlp.export ${{ inputs.mode == 'smoke' && '--limit 200' || '' }}
+        run: python -m onlp.export --int8-keep-layers "${{ inputs.int8_keep_layers }}" ${{ inputs.mode == 'smoke' && '--limit 200' || '' }}
       - name: Report
         if: inputs.mode == 'smoke' || hashFiles('build/train/done') != '' || env.EXPORT == '1'
         run: cat build/release/report.md >> "$GITHUB_STEP_SUMMARY"

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-best.pt -> ONNX fp32 and ONNX int8, checks them against PyTorch and against each other, scores both on
-the test sets and writes the release pack.
+best.pt -> ONNX fp32, fp16 and int8, checks them against PyTorch and against fp32, scores fp32 and int8
+on the test sets (fp16 gives fp32's answers) and writes the release pack.
 
-  build/release/pack/        model.onnx, model.int8.onnx, vocab.txt, labels.json, manifest.json, README.md
-  build/release/own-nlp-int8.zip, own-nlp-fp32.zip
+  build/release/pack/        model.onnx, model.fp16.onnx, model.int8.onnx, vocab.txt, labels.json, manifest.json, README.md
+  build/release/own-nlp-int8.zip, own-nlp-fp16.zip, own-nlp-fp32.zip
   build/release/report.md    scores
 """
 
@@ -49,6 +49,7 @@ def main():
     ap.add_argument("--data", default="build/data")
     ap.add_argument("--out", default="build/release")
     ap.add_argument("--limit", type=int, default=0, help="test sentences per set (smoke test)")
+    ap.add_argument("--int8-keep-layers", default="0", help="encoder layers left fp32 in the int8 model, e.g. 0 or 0,1")
     a = ap.parse_args()
     work, out = Path(a.work), Path(a.out)
     shutil.rmtree(out, ignore_errors=True)
@@ -77,22 +78,20 @@ def main():
                       input_names=["input_ids", "attention_mask"], output_names=tasks, dynamic_axes=axes,
                       do_constant_folding=True, dynamo=False)
 
-    # int8 as in own-g2p v5: per-channel weights with a 7-bit range (reduce_range; without it x86 CPUs without
-    # VNNI can saturate and give wrong answers), the heads' MatMuls kept fp32 (they are small).
-    import onnx
-    from onnxruntime.quantization import QuantType, quantize_dynamic
-    matmuls = [n.name for n in onnx.load(str(onnx_path)).graph.node if n.op_type in ("MatMul", "Gemm")]
-    heads = [m for m in matmuls if "heads" in m] or matmuls[-len(tasks):]
-    quantize_dynamic(str(onnx_path), str(pack / "model.int8.onnx"), weight_type=QuantType.QInt8, per_channel=True,
-                     reduce_range=True, nodes_to_exclude=heads)
-    log(f"int8: {len(matmuls) - len(heads)} of {len(matmuls)} MatMul/Gemm quantized, kept fp32: {heads}")
-    cpu = Path("/proc/cpuinfo").read_text() if Path("/proc/cpuinfo").exists() else ""
-    log("CPU:", next((l.split(":", 1)[1].strip() for l in cpu.splitlines() if l.startswith("model name")), "?"),
-        "| VNNI:", "yes" if ("avx512_vnni" in cpu or "avx_vnni" in cpu) else "no")
+    # int8: per-channel weights with a 7-bit range (reduce_range, as in own-g2p v5), heads and the encoder
+    # layers of --int8-keep-layers kept fp32 (onlp/quant.py: layer 0 is the most sensitive to int8).
+    # fp16: weights stored as float16, computed in float32 (same answers as fp32, half the size).
+    from .quant import compare, cpu_info, int8_exclusions, quantize, to_fp16
+    keep = [int(x) for x in a.int8_keep_layers.split(",") if x.strip()]
+    exclude = int8_exclusions(onnx_path, tasks, keep)
+    quantize(onnx_path, pack / "model.int8.onnx", per_channel=True, reduce_range=True, const_b_only=False, exclude=exclude)
+    log(f"int8: kept fp32: {exclude}")
+    to_fp16(onnx_path, pack / "model.fp16.onnx")
+    log("CPU:", cpu_info())
 
     import onnxruntime as ort
     texts = ["他还在银行工作。", "习近平在北京会见了联合国秘书长古特雷斯", "这个问题我们得好好想一想，不能着急。" * 3]
-    for name in ("model.onnx", "model.int8.onnx"):
+    for name in ("model.onnx", "model.fp16.onnx", "model.int8.onnx"):
         s = ort.InferenceSession(str(pack / name), providers=["CPUExecutionProvider"])
         for t in texts:
             ids = torch.tensor([vocab.encode(t)])
@@ -104,22 +103,22 @@ def main():
             if name == "model.onnx":
                 assert diff < 1e-2, "fp32 ONNX differs from PyTorch"
 
-    # int8 and fp32 must choose the same tag almost everywhere (catches a broken quantization on this CPU).
+    # fp16 must give fp32's tags (>= 99.9% of characters of every head); int8 must where fp32 is confident
+    # (top probability >= 0.9: >= 99.5%). int8 differs more on characters fp32 is unsure about, which is the
+    # normal cost of int8, not a broken kernel. Reported, not fatal: a long training still publishes fp32.
     dev_texts = [r["text"] for r in read_jsonl(Path(a.data) / "dev.jsonl", 0 if not a.limit else 300)][:3000]
     threads = os.cpu_count() or 2
-    f32, i8 = Analyzer(pack, "model.onnx", threads), Analyzer(pack, "model.int8.onnx", threads)
-    agreement = {}
-    ref_scores, int8_scores = f32.scores_of(dev_texts), i8.scores_of(dev_texts)
-    for t in tasks:
-        same = n = 0
-        for x, y in zip(ref_scores, int8_scores):
-            same += int((x[t].argmax(-1) == y[t].argmax(-1)).sum())
-            n += len(x[t])
-        agreement[t] = same / max(1, n)
-    log("int8 vs fp32, same tag:", {t: f"{v:.4%}" for t, v in agreement.items()})
-    int8_ok = min(agreement.values()) > 0.995
-    if not int8_ok:  # reported, not fatal: a long training must still publish its fp32 model
-        log("WARNING: int8 disagrees with fp32 on more than 0.5% of the tags of some head")
+    f32, f16, i8 = (Analyzer(pack, m, threads) for m in ("model.onnx", "model.fp16.onnx", "model.int8.onnx"))
+    ref = f32.scores_of(dev_texts)
+    vs = {"fp16": compare(ref, f16.scores_of(dev_texts), f32, dev_texts),
+          "int8": compare(ref, i8.scores_of(dev_texts), f32, dev_texts)}
+    fp16_ok = min(v["same tag %"] for v in vs["fp16"].values()) >= 99.9
+    int8_ok = min(v["same tag, confident %"] for v in vs["int8"].values()) >= 99.5
+    log("vs fp32:", json.dumps(vs))
+    if not fp16_ok:
+        log("WARNING: fp16 differs from fp32; own-nlp-fp16.zip is left out")
+    if not int8_ok:
+        log("WARNING: int8 differs from fp32 on confident characters")
 
     results = {}
     for name, an in (("own-nlp fp32", f32), ("own-nlp int8", i8)):
@@ -131,7 +130,8 @@ def main():
         "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "commit": os.environ.get("GITHUB_SHA"), "encoder": f"{config['encoder']}@{config['revision']}",
         "tasks": config["tasks"], "vocabulary": config["vocab_size"], "finished_training": finished,
-        "int8_agreement": agreement, "int8_ok": int8_ok, "dev_history": history, "scores": results,
+        "int8_keep_layers": keep, "vs_fp32": vs, "fp16_ok": fp16_ok, "int8_ok": int8_ok, "dev_history": history,
+        "scores": results,
     }
     (pack / "README.md").write_text(PACK_README, encoding="utf-8")
     (pack / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -139,7 +139,10 @@ def main():
     sums = {p.name: sha256(p) for p in files}
     (pack / "sha256.txt").write_text("".join(f"{v}  {k}\n" for k, v in sums.items()), encoding="utf-8")
     common = [p for p in sorted(pack.iterdir()) if not p.name.endswith(".onnx")]
-    for zip_name, model_file in (("own-nlp-int8.zip", "model.int8.onnx"), ("own-nlp-fp32.zip", "model.onnx")):
+    zips = [("own-nlp-int8.zip", "model.int8.onnx"), ("own-nlp-fp32.zip", "model.onnx")]
+    if fp16_ok:
+        zips.insert(1, ("own-nlp-fp16.zip", "model.fp16.onnx"))
+    for zip_name, model_file in zips:
         with zipfile.ZipFile(out / zip_name, "w", zipfile.ZIP_DEFLATED) as z:
             for p in common + [pack / model_file]:
                 z.write(p, p.name)
@@ -148,10 +151,17 @@ def main():
     last = history[-1] if history else None
     md = [f"# own-nlp: {config['encoder']}, heads {', '.join(tasks)}", "",
           f"- `own-nlp-int8.zip`: {size(out / 'own-nlp-int8.zip')} (model {size(pack / 'model.int8.onnx')})",
+          (f"- `own-nlp-fp16.zip`: {size(out / 'own-nlp-fp16.zip')} (model {size(pack / 'model.fp16.onnx')}), "
+           "same answers as fp32" if fp16_ok else "- fp16 left out: it differs from fp32"),
           f"- `own-nlp-fp32.zip`: {size(out / 'own-nlp-fp32.zip')} (model {size(pack / 'model.onnx')})",
-          f"- training finished: {finished}; last dev evaluation: {last}",
-          "- int8 vs fp32, same tag: " + ", ".join(f"{t} {100 * v:.2f}%" for t, v in agreement.items())
-          + ("" if int8_ok else " (**below 99.5% for some head: prefer fp32**)"), "",
+          f"- int8 encoder layers kept fp32: {keep or 'none'}",
+          f"- training finished: {finished}; last dev evaluation: {last}", "",
+          "## Same tag as fp32 on the dev, % of characters", "",
+          "| model | " + " | ".join(tasks) + " |", "|---" * (len(tasks) + 1) + "|",
+          "| fp16 | " + " | ".join(f"{vs['fp16'][t]['same tag %']:.2f}" for t in tasks) + " |",
+          "| int8, all characters | " + " | ".join(f"{vs['int8'][t]['same tag %']:.2f}" for t in tasks) + " |",
+          "| int8, characters fp32 is confident about | " + " | ".join(f"{vs['int8'][t]['same tag, confident %']:.2f}" for t in tasks) + " |",
+          "" if int8_ok else "\n**int8 differs from fp32 on confident characters: prefer fp16.**", "",
           "## Test results", "", markdown(results)]
     report = "\n".join(md)
     (out / "report.md").write_text(report, encoding="utf-8")
