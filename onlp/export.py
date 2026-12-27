@@ -39,6 +39,9 @@ Outputs, float32 [batch, length, tags], one per head (tags in labels.json); row 
   score over its characters.
 - `ner_msra`: BIO persons (PER), places (LOC), organisations (ORG). Viterbi: I-X only after B-X or I-X.
 
+A joint model (onlp/g2pjoint.py) has one more output, `reading` [batch, length, readings of labels.json]:
+a character with one reading in readings.json takes it; with 2+, the highest score among its readings' columns.
+
 `onlp/infer.py` is the reference implementation.
 """
 
@@ -67,8 +70,9 @@ def main():
     if not finished:
         log("WARNING: training did not reach its last step")
 
-    for f in ("vocab.txt", "labels.json"):
-        shutil.copy(work / f, pack / f)
+    for f in ("vocab.txt", "labels.json", "readings.json"):
+        if (work / f).exists():
+            shutil.copy(work / f, pack / f)
     vocab = Vocab.load(pack / "vocab.txt")
     example = torch.tensor([vocab.encode("我们还得再等一会儿")])
     onnx_path = pack / "model.onnx"
@@ -112,7 +116,14 @@ def main():
     ref = f32.scores_of(dev_texts)
     vs = {"fp16": compare(ref, f16.scores_of(dev_texts), f32, dev_texts),
           "int8": compare(ref, i8.scores_of(dev_texts), f32, dev_texts)}
-    fp16_ok = min(v["same tag %"] for v in vs["fp16"].values()) >= 99.9
+    tag_tasks = f32.tasks
+    if f32.readings:  # polyphone readings: same answer as fp32, % of the dev's characters with 2+ readings
+        rf = f32.readings_of(dev_texts)
+        for name, an in (("fp16", f16), ("int8", i8)):
+            got = an.readings_of(dev_texts)
+            pairs = [(x, y) for t, a_, b_ in zip(dev_texts, rf, got) for c, x, y in zip(t, a_, b_) if c in f32.columns]
+            vs[name + " reading"] = 100 * sum(x == y for x, y in pairs) / max(1, len(pairs))
+    fp16_ok = min(v["same tag %"] for k, v in vs["fp16"].items()) >= 99.9 and vs.get("fp16 reading", 100) >= 99.9
     int8_ok = min(v["same tag, confident %"] for v in vs["int8"].values()) >= 99.5
     log("vs fp32:", json.dumps(vs))
     if not fp16_ok:
@@ -157,10 +168,12 @@ def main():
           f"- int8 encoder layers kept fp32: {keep or 'none'}",
           f"- training finished: {finished}; last dev evaluation: {last}", "",
           "## Same tag as fp32 on the dev, % of characters", "",
-          "| model | " + " | ".join(tasks) + " |", "|---" * (len(tasks) + 1) + "|",
-          "| fp16 | " + " | ".join(f"{vs['fp16'][t]['same tag %']:.2f}" for t in tasks) + " |",
-          "| int8, all characters | " + " | ".join(f"{vs['int8'][t]['same tag %']:.2f}" for t in tasks) + " |",
-          "| int8, characters fp32 is confident about | " + " | ".join(f"{vs['int8'][t]['same tag, confident %']:.2f}" for t in tasks) + " |",
+          "| model | " + " | ".join(tag_tasks) + " |", "|---" * (len(tag_tasks) + 1) + "|",
+          "| fp16 | " + " | ".join(f"{vs['fp16'][t]['same tag %']:.2f}" for t in tag_tasks) + " |",
+          "| int8, all characters | " + " | ".join(f"{vs['int8'][t]['same tag %']:.2f}" for t in tag_tasks) + " |",
+          "| int8, characters fp32 is confident about | " + " | ".join(f"{vs['int8'][t]['same tag, confident %']:.2f}" for t in tag_tasks) + " |",
+          (f"\nPolyphone readings, same as fp32 on the dev: fp16 {vs['fp16 reading']:.2f}%, int8 {vs['int8 reading']:.2f}%"
+           if "int8 reading" in vs else ""),
           "" if int8_ok else "\n**int8 differs from fp32 on confident characters: prefer fp16.**", "",
           "## Test results", "", markdown(results)]
     report = "\n".join(md)

@@ -34,6 +34,7 @@ SOURCE_TASKS = {
     "msr": {"cws_msr": "words"},
     "ud": {"cws_ud": "words", "upos_ud": "upos", "xpos_ud": "xpos"},
     "msra": {"ner_msra": "ents"},
+    "g2p": {"reading": "reading"},  # own-g2p-model's polyphone readings (onlp/g2pjoint.py)
 }
 
 
@@ -225,6 +226,10 @@ def targets(row):
             out[task] = bmes(row["words"])
         elif field == "ents":
             out[task] = bio(n, row["ents"])
+        elif field == "reading":
+            out[task] = [None] * n
+            for i, p in row["reading"]:
+                out[task][i] = p
         else:
             out[task] = per_char(row["words"], row[field])
         assert len(out[task]) == n, (task, row["text"])

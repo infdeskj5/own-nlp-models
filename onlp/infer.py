@@ -7,7 +7,9 @@ Reference runtime (numpy + onnxruntime), the steps the app repeats in Kotlin:
   4. words: Viterbi over the BMES scores of the chosen standard (B/M must be followed by M/E, E/S by B/S);
   5. part of speech of a word: the tag with the highest mean score over the word's characters
      (works for words of a user dictionary too);
-  6. entities: Viterbi over BIO (I-X only after B-X or I-X).
+  6. entities: Viterbi over BIO (I-X only after B-X or I-X);
+  7. readings (joint model only, output "reading"): a character with one reading in readings.json takes it;
+     with 2+, the highest score among the columns of its readings (as own-g2p).
 """
 
 import json
@@ -71,9 +73,15 @@ class Analyzer:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = threads
         self.session = ort.InferenceSession(str(pack / model), opts, providers=["CPUExecutionProvider"])
-        self.tasks = [o.name for o in self.session.get_outputs()]
+        outputs = [o.name for o in self.session.get_outputs()]
+        self.tasks = [t for t in outputs if t != "reading"]  # tag heads; "reading" is read by readings_of
         self.vocab = Vocab.load(pack / "vocab.txt")
         self.labels = json.loads((pack / "labels.json").read_text(encoding="utf-8"))
+        self.readings = None
+        if "reading" in outputs:
+            self.readings = json.loads((pack / "readings.json").read_text(encoding="utf-8"))
+            col = {p: k for k, p in enumerate(self.labels["reading"])}
+            self.columns = {c: np.array([col[p] for p in r]) for c, r in self.readings.items() if len(r) > 1}
 
     def scores_of(self, texts, batch=32):
         """For each text, {task: [len(text), labels]} scores."""
@@ -96,6 +104,32 @@ class Analyzer:
             for task, r in zip(self.tasks, res):
                 for b, (k, a, s) in enumerate(part):
                     out[k][task][a:a + len(s)] = r[b, 1:1 + len(s)]
+        return out
+
+    def readings_of(self, texts, batch=32):
+        """For each text, one reading per character (None where readings.json has none)."""
+        out, pieces = [], []
+        for k, t in enumerate(texts):
+            one = [self.readings.get(c) for c in t]
+            out.append([r[0] if r and len(r) == 1 else None for r in one])
+            cuts = cut_points(t)
+            pieces += [(k, a, t[a:b]) for a, b in zip(cuts, cuts[1:]) if b > a and any(c in self.columns for c in t[a:b])]
+        pieces.sort(key=lambda p: len(p[2]))
+        for i in range(0, len(pieces), batch):
+            part = pieces[i:i + batch]
+            n = max(len(p[2]) for p in part) + 2
+            ids = np.zeros((len(part), n), np.int64)
+            att = np.zeros_like(ids)
+            for b, (_, _, s) in enumerate(part):
+                e = self.vocab.encode(s)
+                ids[b, :len(e)] = e
+                att[b, :len(e)] = 1
+            r = self.session.run(["reading"], {"input_ids": ids, "attention_mask": att})[0]
+            for b, (k, a, s) in enumerate(part):
+                for j, c in enumerate(s):
+                    cols = self.columns.get(c)
+                    if cols is not None:
+                        out[k][a + j] = self.labels["reading"][cols[int(r[b, j + 1, cols].argmax())]]
         return out
 
     def words(self, text, scores, std="pku"):

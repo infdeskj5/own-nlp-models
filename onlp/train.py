@@ -11,6 +11,12 @@ run (a later GitHub job) continues where it stopped.
   build/train/best.pt       weights with the best dev score so far (mean of the heads' tag accuracies)
   build/train/done          written when the last step is reached
 
+The joint experiment (onlp/g2pjoint.py): --g2p adds own-g2p-model's polyphone readings as the head
+"reading" (build/data/g2p_train.jsonl; its loss and accuracy only over the readings each character can have,
+as in own-g2p). --g2p-per-epoch draws that many of its pieces anew each epoch, next to all own-nlp pieces.
+--init-g2p starts the encoder and the reading head from own-g2p's weights (build/g2p_init); those then
+learn at --lr and the new heads at --head-lr.
+
 Works on CPU (GitHub runners) and on a CUDA GPU without changes.
 """
 
@@ -28,16 +34,25 @@ from pathlib import Path
 import torch
 
 from .common import Vocab, log, read_jsonl
-from .model import IGNORE, build, collate, encode_rows, from_config
+from .model import IGNORE, build, build_from_g2p, collate, encode_rows, from_config
 
 ENCODER = "hfl/rbt6"  # the encoder of own-g2p v5
 REVISION = "460e5cea82f393f75495db07da8055a957b53a2c"
 
 
-def batches(samples, size, seed):
+def epoch_items(n_main, n_extra, per_epoch_extra, seed):
+    """Indices of one epoch: every main sample and per_epoch_extra of the extra ones (drawn anew each epoch)."""
+    items = list(range(n_main))
+    if n_extra:
+        rng = random.Random(seed * 7 + 1)
+        items += [n_main + k for k in rng.sample(range(n_extra), min(n_extra, per_epoch_extra))]
+    return items
+
+
+def batches(samples, size, seed, items=None):
     """Shuffled batches of similar length; the same list for the same seed, so a resumed run continues it."""
     rng = random.Random(seed)
-    order = list(range(len(samples)))
+    order = list(range(len(samples))) if items is None else list(items)
     rng.shuffle(order)
     out = []
     for i in range(0, len(order), size * 50):
@@ -47,7 +62,13 @@ def batches(samples, size, seed):
     return out
 
 
-def loss_of(outputs, ys, tasks):
+def reading_logits(logits, y, ids, masks):
+    """Scores and gold of the labelled characters, readings a character cannot have masked out."""
+    sel = y != IGNORE
+    return logits[sel].float() + masks[ids[sel]], y[sel]
+
+
+def loss_of(outputs, ys, tasks, ids=None, masks=None):
     total, parts = 0.0, {}
     for t, logits in zip(tasks, outputs):
         y = ys.get(t)
@@ -56,14 +77,18 @@ def loss_of(outputs, ys, tasks):
         y = y.to(logits.device)
         if not bool((y != IGNORE).any()):
             continue
-        l = torch.nn.functional.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), y.reshape(-1), ignore_index=IGNORE)
+        if t == "reading":
+            lg, yy = reading_logits(logits, y, ids.to(logits.device), masks)
+            l = torch.nn.functional.cross_entropy(lg, yy)
+        else:
+            l = torch.nn.functional.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), y.reshape(-1), ignore_index=IGNORE)
         parts[t] = l.item()
         total = total + l
     return total, parts
 
 
-def dev_scores(model, samples, tasks, device, size=64):
-    """{task: tag accuracy} on the dev samples."""
+def dev_scores(model, samples, tasks, device, size=64, masks=None):
+    """{task: tag accuracy} on the dev samples (reading: among the character's readings)."""
     model.eval()
     right, total = Counter(), Counter()
     ordered = sorted(samples, key=lambda s: len(s[0]))
@@ -72,7 +97,11 @@ def dev_scores(model, samples, tasks, device, size=64):
             ids, att, ys = collate(ordered[i:i + size], tasks)
             outputs = model(ids.to(device), att.to(device))
             for t, logits in zip(tasks, outputs):
-                if t in ys:
+                if t == "reading" and t in ys:
+                    lg, yy = reading_logits(logits.cpu(), ys[t], ids, masks.cpu())
+                    right[t] += int((lg.argmax(-1) == yy).sum())
+                    total[t] += len(yy)
+                elif t in ys:
                     y = ys[t]
                     ok = y != IGNORE
                     right[t] += int(((logits.argmax(-1).cpu() == y) & ok).sum())
@@ -96,6 +125,9 @@ def main():
     ap.add_argument("--eval-every", type=int, default=3000, help="steps between dev evaluations")
     ap.add_argument("--dev-limit", type=int, default=0, help="dev pieces used to pick the checkpoint (0 = all)")
     ap.add_argument("--limit", type=int, default=0, help="N training pieces per source only (smoke test)")
+    ap.add_argument("--g2p", action="store_true", help="also train the reading head on build/data/g2p_*.jsonl")
+    ap.add_argument("--g2p-per-epoch", type=int, default=0, help="g2p pieces per epoch (0 = all)")
+    ap.add_argument("--init-g2p", default="", help="start from own-g2p's weights (folder of onlp.g2pjoint init)")
     a = ap.parse_args()
     started = time.time()
     work = Path(a.work)
@@ -108,6 +140,14 @@ def main():
     labels = json.loads((Path(a.data) / "labels.json").read_text(encoding="utf-8"))
     rows = read_jsonl(Path(a.data) / "train.jsonl")
     dev_rows = read_jsonl(Path(a.data) / "dev.jsonl")
+    g2p_rows, g2p_dev = [], []
+    if a.g2p:
+        g2p_rows = read_jsonl(Path(a.data) / "g2p_train.jsonl", a.limit)
+        g2p_dev = read_jsonl(Path(a.data) / "g2p_dev.jsonl")
+        random.Random(3).shuffle(g2p_dev)
+        g2p_dev = g2p_dev[:max(200, a.limit // 5)] if a.limit else g2p_dev[:a.dev_limit or len(g2p_dev)]
+    else:
+        labels.pop("reading", None)
     if a.limit:
         per = defaultdict(list)
         for r in rows:
@@ -128,34 +168,58 @@ def main():
         vocab = Vocab.load(work / "vocab.txt")
         model = from_config(config)
     else:
-        seen = Counter(c for r in rows for c in r["text"])
+        seen = Counter(c for r in rows + g2p_rows for c in r["text"])
         chars = {c for c, n in seen.items() if n >= 3}
         tasks = [[t, len(v)] for t, v in labels.items()]
-        model, vocab, added = build(a.encoder, a.revision, tasks, chars)
+        if a.init_g2p:
+            model, vocab, added, g = build_from_g2p(a.init_g2p, tasks, chars)
+            a.encoder, a.revision = g["encoder"], g["revision"]
+        else:
+            model, vocab, added = build(a.encoder, a.revision, tasks, chars)
         config = {"encoder": a.encoder, "revision": a.revision, "tasks": tasks, "vocab_size": len(vocab.tokens),
                   "added_chars": added, "epochs": a.epochs, "batch": a.batch, "lr": a.lr, "head_lr": a.head_lr,
-                  "repeat": a.repeat, "limit": a.limit}
+                  "repeat": a.repeat, "limit": a.limit, "g2p": a.g2p, "g2p_per_epoch": a.g2p_per_epoch,
+                  "init_g2p": bool(a.init_g2p)}
         cfg_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
         vocab.save(work / "vocab.txt")
-        shutil.copy(Path(a.data) / "labels.json", work / "labels.json")
+        (work / "labels.json").write_text(json.dumps(labels, ensure_ascii=False, indent=1), encoding="utf-8")
+        if a.g2p:
+            shutil.copy(Path(a.data) / "readings.json", work / "readings.json")
     tasks = [t for t, _ in config["tasks"]]
     model.to(device)
 
+    labels = json.loads((work / "labels.json").read_text(encoding="utf-8"))
+    masks = None
+    if "reading" in tasks:
+        readings = json.loads((work / "readings.json").read_text(encoding="utf-8"))
+        col = {p: k for k, p in enumerate(labels["reading"])}
+        masks = torch.full((len(vocab.tokens), len(col)), -1e4)
+        for k, tok in enumerate(vocab.tokens):
+            for p in readings.get(tok, []):
+                if p in col:
+                    masks[k, col[p]] = 0.0
+        masks = masks.to(device)
     samples = encode_rows(rows, vocab, labels)
-    dev = encode_rows(dev_rows, vocab, labels)
+    n_main = len(samples)
+    samples += encode_rows(g2p_rows, vocab, labels)
+    n_extra = len(samples) - n_main
+    per_extra = min(n_extra, config.get("g2p_per_epoch") or n_extra)
+    dev = encode_rows(dev_rows + g2p_dev, vocab, labels)
     unk = sum(t == 1 for s in samples[:20000] for t in s[0]) / max(1, sum(len(s[0]) for s in samples[:20000]))
     per_task = Counter(t for s in samples for t in s[1])
+    if n_extra:
+        log(f"g2p: {n_extra} pieces, {per_extra} drawn per epoch")
     log(f"{len(samples)} training pieces ({dict(per_task)}), {len(dev)} dev pieces, vocabulary {len(vocab.tokens)} "
         f"({config['added_chars']} added), [UNK] {unk:.3%} of tokens, device {device}, {torch.get_num_threads()} threads")
 
     groups = defaultdict(list)
     for name, p in model.named_parameters():
-        enc = name.startswith("encoder.")
+        enc = name.startswith("encoder.") or (config.get("init_g2p") and name.startswith("heads.reading."))
         decay = p.ndim > 1 and "LayerNorm" not in name
         groups[enc, decay].append(p)
     opt = torch.optim.AdamW([{"params": ps, "lr": a.lr if enc else a.head_lr, "weight_decay": 0.01 if dec else 0.0}
                              for (enc, dec), ps in groups.items()])
-    per_epoch = math.ceil(len(samples) / a.batch)
+    per_epoch = math.ceil((n_main + per_extra) / a.batch)
     total = max(1, int(per_epoch * config["epochs"]))
     warmup = max(1, total // 20)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min((s + 1) / warmup, max(0.0, (total - s) / max(1, total - warmup))))
@@ -176,7 +240,7 @@ def main():
 
     def evaluate():
         nonlocal best
-        scores = dev_scores(model, dev, tasks, device)
+        scores = dev_scores(model, dev, tasks, device, masks=masks)
         mean = sum(scores.values()) / max(1, len(scores))
         history.append([step, round(mean, 6), {t: round(v, 5) for t, v in scores.items()}])
         if mean > best:
@@ -185,15 +249,18 @@ def main():
         log(f"== step {step}/{total}: dev mean {mean:.4%} (" + ", ".join(f"{t} {v:.2%}" for t, v in scores.items())
             + f"), best {best:.4%}")
 
+    if config.get("init_g2p") and step == 0 and not history:
+        evaluate()  # the starting point: own-g2p's reading accuracy, untrained new heads
     model.train()
     run_loss, seen_n, t0 = 0.0, 0, time.time()
     while step < total:
-        epoch_batches = batches(samples, a.batch, 1313 + step // per_epoch)
+        ep = step // per_epoch
+        epoch_batches = batches(samples, a.batch, 1313 + ep, epoch_items(n_main, n_extra, per_extra, ep))
         for batch in epoch_batches[step % per_epoch:]:
             ids, att, ys = collate([samples[k] for k in batch], tasks)
             with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=device == "cuda"):
                 outputs = model(ids.to(device), att.to(device))
-            loss, _ = loss_of(outputs, ys, tasks)
+            loss, _ = loss_of(outputs, ys, tasks, ids, masks)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()

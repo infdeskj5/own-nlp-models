@@ -13,6 +13,10 @@ on:
       limit:
         description: "About this many sentences (0 = all)"
         default: "0"
+      joint:
+        description: "own_release is a joint model: also use its reading head as the polyphone model"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -63,6 +67,9 @@ jobs:
           a="--limit ${{ inputs.limit }}"
           python -m onlp.pipeline words $a --ltp --own build/packs/own-nlp
           python -m onlp.pipeline g2p $a --g2p build/packs/own-g2p
+          if [ "${{ inputs.joint }}" = "true" ]; then
+            python -m onlp.pipeline g2p $a --joint build/packs/own-nlp --g2p-name "joint readings int8"
+          fi
           python -m onlp.pipeline library $a
           python -m onlp.pipeline score $a
           # Gold of own-g2p-model (all its corrections), and 了 after 不/得 not forced to le5

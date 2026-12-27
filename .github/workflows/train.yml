@@ -25,6 +25,15 @@ on:
       repeat:
         description: "Sources seen several times per epoch"
         default: "ud=3"
+      lr:
+        description: "Encoder learning rate"
+        default: "5e-5"
+      g2p:
+        description: "Joint experiment: commit of infdeskj5/own-g2p-model whose data trains a reading head, starting from own-g2p v5's weights (empty = no reading head)"
+        default: ""
+      g2p_per_epoch:
+        description: "Joint experiment: own-g2p pieces drawn per epoch"
+        default: "170000"
       release_tag:
         default: "own-nlp-v1"
       int8_keep_layers:
@@ -85,6 +94,36 @@ jobs:
           key: sources-v1
       - name: Build the data
         run: python -m onlp.prepare --use "${{ inputs.use }}" && cat build/data/stats.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Get own-g2p-model ${{ inputs.g2p }}
+        if: inputs.g2p != ''
+        uses: actions/checkout@v4
+        with:
+          repository: infdeskj5/own-g2p-model
+          ref: ${{ inputs.g2p }}
+          path: build/own-g2p
+          persist-credentials: false
+      - uses: actions/cache@v4
+        if: inputs.g2p != ''
+        with:
+          path: build/g2p_sources
+          key: g2p-sources-${{ inputs.g2p }}
+      - name: Build the own-g2p data
+        if: inputs.g2p != ''
+        run: |
+          (cd build/own-g2p && python -m g2p.prepare --work ../g2p_sources --out ../g2p_data)
+          python -m onlp.g2pjoint prepare build/g2p_data
+          cat build/g2p_data/stats.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Rebuild own-g2p v5's weights (average of four checkpoints)
+        if: inputs.g2p != '' && inputs.resume_run == ''
+        run: |
+          n=0
+          for z in checkpoint-run51037537644.zip checkpoint-run51279653877.zip; do
+            n=$((n + 1))
+            gh release download workflow-artifacts-2026-12 -R infdeskj5/own-g2p-model -p "$z" -D build/zips
+            unzip -q "build/zips/$z" -d "build/ck/$n" && rm "build/zips/$z"
+          done
+          python -m onlp.g2pjoint init build/ck/1 build/ck/2
+          rm -rf build/ck
       - name: Load the checkpoint of run ${{ inputs.resume_run }}
         if: inputs.resume_run != ''
         uses: actions/download-artifact@v4
@@ -95,10 +134,14 @@ jobs:
           github-token: ${{ github.token }}
       - name: Train (smoke)
         if: inputs.mode == 'smoke'
-        run: python -m onlp.train --encoder "${{ inputs.encoder }}" --revision "${{ inputs.revision }}" --repeat "${{ inputs.repeat }}" --limit 1500 --epochs 1 --eval-every 60
+        run: python -m onlp.train --encoder "${{ inputs.encoder }}" --revision "${{ inputs.revision }}" --repeat "${{ inputs.repeat }}" --lr "${{ inputs.lr }}" $G2P_ARGS --limit 1500 --epochs 1 --eval-every 60
+        env:
+          G2P_ARGS: ${{ inputs.g2p != '' && format('--g2p --g2p-per-epoch {0} --init-g2p build/g2p_init', inputs.g2p_per_epoch) || '' }}
       - name: Train (round ${{ inputs.round }})
         if: inputs.mode == 'full'
-        run: python -m onlp.train --encoder "${{ inputs.encoder }}" --revision "${{ inputs.revision }}" --repeat "${{ inputs.repeat }}" --epochs "${{ inputs.epochs }}" --minutes 300
+        run: python -m onlp.train --encoder "${{ inputs.encoder }}" --revision "${{ inputs.revision }}" --repeat "${{ inputs.repeat }}" --lr "${{ inputs.lr }}" $G2P_ARGS --epochs "${{ inputs.epochs }}" --minutes 300
+        env:
+          G2P_ARGS: ${{ inputs.g2p != '' && format('--g2p --g2p-per-epoch {0} --init-g2p build/g2p_init', inputs.g2p_per_epoch) || '' }}
       - uses: actions/upload-artifact@v4
         if: inputs.mode == 'full'
         with:
@@ -117,12 +160,22 @@ jobs:
           fi
           gh workflow run train.yml --ref "${{ github.ref_name }}" -f mode=full -f encoder="${{ inputs.encoder }}" \
             -f revision="${{ inputs.revision }}" -f epochs="${{ inputs.epochs }}" -f use="${{ inputs.use }}" \
-            -f repeat="${{ inputs.repeat }}" -f release_tag="${{ inputs.release_tag }}" -f int8_keep_layers="${{ inputs.int8_keep_layers }}" -f max_rounds="${{ inputs.max_rounds }}" \
+            -f repeat="${{ inputs.repeat }}" -f lr="${{ inputs.lr }}" -f g2p="${{ inputs.g2p }}" -f g2p_per_epoch="${{ inputs.g2p_per_epoch }}" \
+            -f release_tag="${{ inputs.release_tag }}" -f int8_keep_layers="${{ inputs.int8_keep_layers }}" -f max_rounds="${{ inputs.max_rounds }}" \
             -f resume_run="${{ github.run_id }}" -f round="$next" -f commit="$COMMIT"
           echo "Round $next started." >> "$GITHUB_STEP_SUMMARY"
       - name: Export and score
         if: inputs.mode == 'smoke' || hashFiles('build/train/done') != '' || env.EXPORT == '1'
         run: python -m onlp.export --int8-keep-layers "${{ inputs.int8_keep_layers }}" ${{ inputs.mode == 'smoke' && '--limit 200' || '' }}
+      - name: Compare the readings with own-g2p v5
+        if: inputs.g2p != '' && (inputs.mode == 'smoke' || hashFiles('build/train/done') != '' || env.EXPORT == '1')
+        run: |
+          for m in int8 fp32; do
+            gh release download own-g2p-v5 -R infdeskj5/own-g2p-model -p "own-g2p-$m.zip" -D build/zips
+            unzip -o -q "build/zips/own-g2p-$m.zip" -d build/own-g2p-v5 && rm "build/zips/own-g2p-$m.zip"
+          done
+          python -m onlp.g2pjoint reference build/own-g2p/g2p/infer.py build/own-g2p-v5:model.int8.onnx build/own-g2p-v5:model.onnx \
+            ${{ inputs.mode == 'smoke' && '--limit 200' || '' }}
       - name: Report
         if: inputs.mode == 'smoke' || hashFiles('build/train/done') != '' || env.EXPORT == '1'
         run: cat build/release/report.md >> "$GITHUB_STEP_SUMMARY"
@@ -143,3 +196,6 @@ jobs:
             gh release create "$tag" build/release/*.zip build/release/report.md --target "$COMMIT" \
               --title "own-nlp ${{ inputs.encoder }} ($tag)" --notes-file build/release/report.md
           fi
+      - name: Test the joint model in the app's pipeline
+        if: inputs.mode == 'full' && inputs.g2p != '' && (hashFiles('build/train/done') != '' || env.EXPORT == '1')
+        run: gh workflow run pipeline.yml --ref "${{ github.ref_name }}" -f own_release="${{ inputs.release_tag }}" -f joint=true

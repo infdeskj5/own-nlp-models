@@ -50,6 +50,35 @@ def known_words(data, src):
             if r["src"] == src for w in r.get("words", [])}
 
 
+def right(p, gold, lenient):
+    """own-g2p's check: gold may be "a|b"; lenient ignores a neutral tone on either side."""
+    golds = gold.split("|")
+    return p in golds or (lenient and p is not None and any(p[:-1] == g[:-1] and "5" in (p[-1], g[-1]) for g in golds))
+
+
+def reading_scores(readings_of, data, limit=0):
+    """own-g2p's tests (test_g2p_everyday, test_g2p_cpp): % right, exact and neutral tone ignored, for all
+    polyphones and for CPP's 623 and the others. readings_of: texts -> readings per character."""
+    data = Path(data)
+    cpp = set((data / "cpp_polyphones.txt").read_text(encoding="utf-8").strip())
+    out = {}
+    for name, label in (("test_g2p_everyday", "everyday readings"), ("test_g2p_cpp", "CPP test readings")):
+        path = data / f"{name}.jsonl"
+        if not path.exists():
+            continue
+        rows = read_jsonl(path, limit)
+        preds = readings_of([r["text"] for r in rows])
+        items = [(r["text"][i], gold, p[i]) for r, p in zip(rows, preds) for i, gold in r["reading"]]
+        res = {}
+        for g, xs in (("all", items), ("CPP", [x for x in items if x[0] in cpp]), ("other", [x for x in items if x[0] not in cpp])):
+            if xs:
+                res[f"{g} exact"] = 100 * sum(right(x[2], x[1], False) for x in xs) / len(xs)
+                res[f"{g} lenient"] = 100 * sum(right(x[2], x[1], True) for x in xs) / len(xs)
+                res[f"{g} n"] = len(xs)
+        out[label] = res
+    return out
+
+
 def score(analyzer, data, limit=0, batch=32):
     """{test: {metric: value}} for an onlp Analyzer."""
     data = Path(data)
@@ -79,6 +108,8 @@ def score(analyzer, data, limit=0, batch=32):
         if src == "msra":
             pred = [[list(e) for e in analyzer.entities(t, s)] for t, s in zip(texts, scores)]
             out["msra entities"] = ner_scores([r["ents"] for r in rows], pred)
+    if getattr(analyzer, "readings", None):
+        out.update(reading_scores(analyzer.readings_of, data, limit))
     return out
 
 

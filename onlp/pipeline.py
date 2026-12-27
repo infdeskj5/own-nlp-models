@@ -143,6 +143,17 @@ def part_words(a):
 # ─── own-g2p ─────────────────────────────────────────────────────────────────
 
 def part_g2p(a):
+    if a.joint:  # the reading head of a joint own-nlp pack (onlp/g2pjoint.py)
+        from .infer import Analyzer
+        texts = used_texts(a.limit)
+        an = Analyzer(a.joint, a.g2p_model, a.threads)
+        t0 = time.time()
+        readings = an.readings_of(texts)
+        spent = time.time() - t0
+        save(f"g2p_{a.g2p_name}.json", dict(zip(texts, readings)))
+        record_time(a.g2p_name, spent, len(texts))
+        log(f"{a.g2p_name}: {spent:.0f} s")
+        return
     path = fetch(OWN_G2P_INFER, SRC / f"own_g2p_infer_{OWN_G2P_COMMIT[:7]}.py")
     spec = importlib.util.spec_from_file_location("own_g2p_infer", path)
     mod = importlib.util.module_from_spec(spec)
@@ -397,6 +408,7 @@ def main():
     ap.add_argument("--own", help="own-nlp pack folder")
     ap.add_argument("--own-models", default="model.int8.onnx,model.onnx")
     ap.add_argument("--g2p", help="own-g2p pack folder")
+    ap.add_argument("--joint", help="g2p: read with the reading head of this joint own-nlp pack instead")
     ap.add_argument("--g2p-model", default="model.int8.onnx")
     ap.add_argument("--g2p-name", default="own-g2p int8")
     ap.add_argument("--node", default="build/node", help="folder with pinyin-pro and @pinyin-pro/data installed")

@@ -82,6 +82,39 @@ def build(encoder_name, revision, tasks, chars):
     return MultiTagger(enc, tasks), Vocab(keep + extra), len(extra)
 
 
+def build_from_g2p(init, tasks, chars):
+    """
+    own-g2p-model's trained encoder and reading head (folder made by `onlp.g2pjoint init`: config.json,
+    vocab.txt, weights.pt) plus new heads for the other tasks. Characters of `chars` missing from own-g2p's
+    vocabulary are added (embedding = mean of the others), so the model reads both datasets.
+    """
+    import json
+    from pathlib import Path
+    from transformers import AutoConfig, AutoModel
+    init = Path(init)
+    g = json.loads((init / "config.json").read_text(encoding="utf-8"))
+    vocab = Vocab.load(init / "vocab.txt")
+    state = torch.load(init / "weights.pt", map_location="cpu", weights_only=True)
+    c = AutoConfig.from_pretrained(g["encoder"], revision=g["revision"])
+    c.vocab_size = g["vocab_size"]
+    enc = AutoModel.from_config(c, add_pooling_layer=False)
+    enc.load_state_dict({k[len("encoder."):]: v for k, v in state.items() if k.startswith("encoder.")})
+    have = set(vocab.tokens)
+    extra = sorted(ch for ch in chars if ch not in have and ch.lower() == ch)
+    emb = enc.get_input_embeddings().weight.data
+    new = torch.cat([emb, emb[len(SPECIAL):].mean(0, keepdim=True).repeat(len(extra), 1)])
+    layer = torch.nn.Embedding(new.shape[0], new.shape[1], padding_idx=PAD)
+    layer.weight.data.copy_(new)
+    enc.set_input_embeddings(layer)
+    enc.config.vocab_size = new.shape[0]
+    model = MultiTagger(enc, tasks)
+    n_read = dict(tasks)["reading"]
+    assert state["head.weight"].shape[0] == n_read, "own-g2p's reading list differs from labels.json's"
+    model.heads["reading"].weight.data.copy_(state["head.weight"])
+    model.heads["reading"].bias.data.copy_(state["head.bias"])
+    return model, Vocab(vocab.tokens + extra), len(extra), g
+
+
 def from_config(config, **kw):
     """An untrained model with the shapes in config (for loading a checkpoint)."""
     from transformers import AutoConfig, AutoModel
