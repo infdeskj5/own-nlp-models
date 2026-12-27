@@ -19,7 +19,10 @@ study's hand-corrected readings. Scores are split into CPP's 623 polyphones and 
   python -m onlp.pipeline words --ltp --own build/packs/own-nlp   -> build/pipeline/words_*.json
   python -m onlp.pipeline g2p --g2p build/packs/own-g2p            -> build/pipeline/g2p_*.json
   python -m onlp.pipeline library --node build/node                -> build/pipeline/pp_modern.jsonl
-  python -m onlp.pipeline score                                    -> build/pipeline/report.md, errors.tsv
+  python -m onlp.pipeline score [--everyday F] [--le-guard] [--name N] -> build/pipeline/report{N}.md, errors{N}.tsv
+
+--le-guard (a test, not in the app): 了 right after 不 or 得 (V不了, V得了: liǎo) is not forced to le5 by its
+particle tag; the model, else pinyin-pro, decides.
 """
 
 import argparse
@@ -56,8 +59,8 @@ def canon(p):
     return "er5" if p == "r5" else p
 
 
-def load_everyday(limit=0):
-    with gzip.open(EVERYDAY, "rt", encoding="utf-8") as f:
+def load_everyday(limit=0, path=None):
+    with gzip.open(path or EVERYDAY, "rt", encoding="utf-8") as f:
         d = json.load(f)
     texts, items = d["texts"], d["items"]
     if limit:
@@ -198,8 +201,13 @@ def ok(p, gold):
 
 
 class Pipeline:
-    def __init__(self, ced, lib):
-        self.ced, self.lib = ced, lib
+    def __init__(self, ced, lib, le_guard=False):
+        self.ced, self.lib, self.le_guard = ced, lib, le_guard
+
+    def particle(self, t, i, pos):
+        if pos not in PARTICLE:
+            return False
+        return not (self.le_guard and t[i] == "了" and i and t[i - 1] in "不得")
 
     def resolve(self, t, words, poss, model):
         """The app's reading of every character of t."""
@@ -210,7 +218,7 @@ class Pipeline:
             if len(R) == 1:
                 return R[0]
             if R:
-                if c in POS_RULES and pos in PARTICLE and POS_RULES[c] in R:
+                if c in POS_RULES and self.particle(t, i, pos) and POS_RULES[c] in R:
                     return POS_RULES[c]
                 m = model.get((t, i))
                 if m and m in R:
@@ -243,7 +251,8 @@ def pct(a, n):
 
 
 def part_score(a):
-    texts, items = load_everyday(a.limit)
+    everyday = Path(a.everyday).resolve() if a.everyday else EVERYDAY
+    texts, items = load_everyday(a.limit, everyday)
     ced, ced_hash = load_cedict()
     cpp = defaultdict(set)
     for line in fetch(CPP_URL, SRC / "cpp_polyphonic_chars.txt").read_text(encoding="utf-8").splitlines():
@@ -277,7 +286,7 @@ def part_score(a):
         g = json.loads(path.read_text(encoding="utf-8"))
         models[path.stem[len("g2p_"):]] = {(t, i): r for t, rs in g.items() for i, r in enumerate(rs) if r}
 
-    pipe = Pipeline(ced, lib)
+    pipe = Pipeline(ced, lib, a.le_guard)
     preds, results = {}, {}
     for sname, seg in segs.items():
         for mname, model in models.items():
@@ -299,6 +308,7 @@ def part_score(a):
 
     seg_names = list(segs)
     L = ["# Pinyin through the app's pipeline: LTP Small or own-nlp words", "",
+         f"Test `{everyday.name}`" + (", 了 after 不/得 not forced to le5 (--le-guard)" if a.le_guard else ", the app's rules") + ".", "",
          f"Everyday test (AISHELL-3 test transcripts, hand-corrected readings): {len({r[0] for r in items})} sentences, "
          f"{len(items)} characters with 2+ readings. CC-CEDICT sha256 {ced_hash[:16]}.", "",
          "Accuracy of the final reading. \"623\" = CPP's polyphones (the characters g2pW knows); \"other\" = the "
@@ -357,7 +367,7 @@ def part_score(a):
                 nf, nb = sum(fixed.values()), sum(broken.values())
                 L.append(f"| {s} | {nf} | {nb} | {nf - nb:+d} | {top(fixed)} | {top(broken)} |")
             L.append("")
-    (OUT / "errors.tsv").write_text("\n".join(errors) + "\n", encoding="utf-8")
+    (OUT / f"errors{a.name}.tsv").write_text("\n".join(errors) + "\n", encoding="utf-8")
 
     # Examples for the first own-nlp int8 standard with own-g2p, else g2pW v3
     pick_m = next((m for m in models if m not in ("no model", "g2pW v3")), "g2pW v3")
@@ -374,8 +384,8 @@ def part_score(a):
             L.append(f"| {r[2]} | {r[4]} ({r[3]}) | {r[5]} | {r[6]} | {r[7]} | {r[8]} | {r[9]} |")
         L.append("")
     report = "\n".join(L) + "\n"
-    (OUT / "report.md").write_text(report, encoding="utf-8")
-    save("results.json", {f"{s} | {m}": v for (s, m), v in results.items()})
+    (OUT / f"report{a.name}.md").write_text(report, encoding="utf-8")
+    save(f"results{a.name}.json", {f"{s} | {m}": v for (s, m), v in results.items()})
     print(report)
 
 
@@ -392,6 +402,9 @@ def main():
     ap.add_argument("--node", default="build/node", help="folder with pinyin-pro and @pinyin-pro/data installed")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--out", help="output folder (default build/pipeline)")
+    ap.add_argument("--everyday", help="score: test file (default data/everyday.json.gz)")
+    ap.add_argument("--le-guard", action="store_true", help="score: 了 after 不/得 is not forced to le5")
+    ap.add_argument("--name", default="", help="score: suffix of the report, errors and results files")
     a = ap.parse_args()
     global OUT
     if a.out:

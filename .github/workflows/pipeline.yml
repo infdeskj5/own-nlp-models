@@ -65,6 +65,9 @@ jobs:
           python -m onlp.pipeline g2p $a --g2p build/packs/own-g2p
           python -m onlp.pipeline library $a
           python -m onlp.pipeline score $a
+          # Gold of own-g2p-model (all its corrections), and 了 after 不/得 not forced to le5
+          python -m onlp.pipeline score $a --everyday data/everyday_own-g2p.json.gz --name _own-g2p-gold > /dev/null
+          python -m onlp.pipeline score $a --everyday data/everyday_own-g2p.json.gz --le-guard --name _own-g2p-gold_guard > /dev/null
           cat build/pipeline/report.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
