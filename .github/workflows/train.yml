@@ -120,7 +120,9 @@ jobs:
           for z in checkpoint-run51037537644.zip checkpoint-run51279653877.zip; do
             n=$((n + 1))
             gh release download workflow-artifacts-2026-12 -R infdeskj5/own-g2p-model -p "$z" -D build/zips
-            unzip -q "build/zips/$z" -d "build/ck/$n" && rm "build/zips/$z"
+            mkdir -p "build/ck/$n"
+            unzip -q "build/zips/$z" -d "build/ck/$n"
+            rm "build/zips/$z"
           done
           python -m onlp.g2pjoint init build/ck/1 build/ck/2
           rm -rf build/ck
@@ -172,7 +174,9 @@ jobs:
         run: |
           for m in int8 fp32; do
             gh release download own-g2p-v5 -R infdeskj5/own-g2p-model -p "own-g2p-$m.zip" -D build/zips
-            unzip -o -q "build/zips/own-g2p-$m.zip" -d build/own-g2p-v5 && rm "build/zips/own-g2p-$m.zip"
+            mkdir -p build/own-g2p-v5
+            unzip -o -q "build/zips/own-g2p-$m.zip" -d build/own-g2p-v5
+            rm "build/zips/own-g2p-$m.zip"
           done
           python -m onlp.g2pjoint reference build/own-g2p/g2p/infer.py build/own-g2p-v5:model.int8.onnx build/own-g2p-v5:model.onnx \
             ${{ inputs.mode == 'smoke' && '--limit 200' || '' }}
