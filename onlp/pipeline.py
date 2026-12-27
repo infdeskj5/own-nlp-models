@@ -1,0 +1,404 @@
+"""
+Pinyin through the app's pipeline, with LTP Small or own-nlp splitting the words.
+
+Replays Popup OCR's PinyinConverter the way the 2026-12-17 pinyin study did (its simulate_app.py):
+
+  words      the segmenter's words and their part of speech
+  dictionary CC-CEDICT stands in for the app's dictionaries: a word with one reading takes it
+  particles  了 着 过 得 tagged as a particle are read le5 zhe5 guo5 de5
+             (LTP's tag "u"; own-nlp's UD XPOS AS, DEC, DEV or UH)
+  model      for one-character words with 2+ readings, and for characters of words the dictionary lacks:
+             none, g2pW v3 (its answers from the study, only CPP's 623 characters) or own-g2p
+  library    pinyin-pro + "modern" dictionary, if its reading is one of the dictionary's
+  fallback   the dictionary's first reading
+  rules      the context rules (pinyin_rules.py, as PinyinRules.kt)
+
+Test: data/everyday.json.gz, every character with 2+ readings in the AISHELL-3 test transcripts, with the
+study's hand-corrected readings. Scores are split into CPP's 623 polyphones and the other characters.
+
+  python -m onlp.pipeline words --ltp --own build/packs/own-nlp   -> build/pipeline/words_*.json
+  python -m onlp.pipeline g2p --g2p build/packs/own-g2p            -> build/pipeline/g2p_*.json
+  python -m onlp.pipeline library --node build/node                -> build/pipeline/pp_modern.jsonl
+  python -m onlp.pipeline score                                    -> build/pipeline/report.md, errors.tsv
+"""
+
+import argparse
+import gzip
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+import zipfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from .common import ROOT, fetch, log, sha256
+from .pinyin_rules import rule
+
+OUT = ROOT / "build" / "pipeline"
+SRC = ROOT / "build" / "sources"
+EVERYDAY = ROOT / "data" / "everyday.json.gz"
+CEDICT_URL = "https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.zip"  # not versioned: its hash is logged
+CPP_URL = "https://raw.githubusercontent.com/GitYCC/g2pW/b9328ce8129c4717a70f16a2688542a0197541dd/cpp_dataset/POLYPHONIC_CHARS.txt"
+LTP_REPO, LTP_REVISION = "LTP/small", "dea87bf0da3c5d054bbd426a78d7fa9efd347799"  # the revision the app exported
+OWN_G2P_COMMIT = "1271838c255c47c5e7e8406ce537f00d75d845a1"
+OWN_G2P_INFER = f"https://raw.githubusercontent.com/infdeskj5/own-g2p-model/{OWN_G2P_COMMIT}/g2p/infer.py"
+PUNCT = "，。？！、；：,.?!;:…—“”\"'（）()"
+PARTICLE = {"u", "AS", "DEC", "DEV", "UH"}
+POS_RULES = {"得": "de5", "了": "le5", "着": "zhe5", "过": "guo5"}
+STDS = ("pku", "msr", "ud")
+
+
+def canon(p):
+    p = p.lower().replace("u:", "v").replace("ü", "v")
+    return "er5" if p == "r5" else p
+
+
+def load_everyday(limit=0):
+    with gzip.open(EVERYDAY, "rt", encoding="utf-8") as f:
+        d = json.load(f)
+    texts, items = d["texts"], d["items"]
+    if limit:
+        keep = set(range(0, len(texts), max(1, len(texts) // limit)))
+        items = [r for r in items if r[0] in keep]
+    return texts, items
+
+
+def used_texts(limit):
+    texts, items = load_everyday(limit)
+    return [texts[k] for k in sorted({r[0] for r in items})]
+
+
+def save(name, obj):
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / name).write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+
+def record_time(name, seconds, n):
+    path = OUT / "times.json"
+    t = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    t[name] = {"seconds": round(seconds, 1), "texts": n, "cpus": os.cpu_count()}
+    save("times.json", t)
+
+
+# ─── words ───────────────────────────────────────────────────────────────────
+
+def run_ltp(texts, batch=32):
+    import torch
+    from huggingface_hub import snapshot_download
+    from ltp import LTP
+    torch.set_num_threads(os.cpu_count() or 2)
+    model = LTP(snapshot_download(LTP_REPO, revision=LTP_REVISION))
+    out = {}
+    order = sorted(texts, key=len)
+    t0 = time.time()
+    for b in range(0, len(order), batch):
+        part = order[b:b + batch]
+        r = model.pipeline(part, tasks=["cws", "pos"])
+        for t, w, p in zip(part, r.cws, r.pos):
+            if "".join(w) != t:
+                w, p = list(t), ["x"] * len(t)
+            out[t] = [list(w), list(p)]
+    return out, time.time() - t0
+
+
+def run_own(pack, model, texts, threads):
+    from .infer import Analyzer
+    an = Analyzer(pack, model, threads)
+    t0 = time.time()
+    scores = an.scores_of(texts)
+    spent = time.time() - t0
+    out = {std: {} for std in STDS}
+    for t, s in zip(texts, scores):
+        for std in STDS:
+            w = an.words(t, s, std)
+            out[std][t] = [w, an.pos(w, s, "xpos_ud")]
+    return out, spent
+
+
+def part_words(a):
+    texts = used_texts(a.limit)
+    log(f"{len(texts)} sentences")
+    if a.ltp:
+        res, spent = run_ltp(texts)
+        save("words_LTP Small.json", res)
+        record_time("LTP Small", spent, len(texts))
+        log(f"LTP Small: {spent:.0f} s")
+    for model in a.own_models.split(","):
+        if not a.own:
+            break
+        tag = "int8" if "int8" in model else "fp16" if "fp16" in model else "fp32"
+        res, spent = run_own(a.own, model, texts, a.threads)
+        for std, words in res.items():
+            save(f"words_own-nlp {std} {tag}.json", words)
+        record_time(f"own-nlp {tag}", spent, len(texts))
+        log(f"own-nlp {tag}: {spent:.0f} s")
+
+
+# ─── own-g2p ─────────────────────────────────────────────────────────────────
+
+def part_g2p(a):
+    path = fetch(OWN_G2P_INFER, SRC / f"own_g2p_infer_{OWN_G2P_COMMIT[:7]}.py")
+    spec = importlib.util.spec_from_file_location("own_g2p_infer", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    texts = used_texts(a.limit)
+    g = mod.G2P(a.g2p, a.g2p_model, a.threads)
+    t0 = time.time()
+    readings = g.readings_of(texts)
+    spent = time.time() - t0
+    save(f"g2p_{a.g2p_name}.json", dict(zip(texts, readings)))
+    record_time(a.g2p_name, spent, len(texts))
+    log(f"{a.g2p_name}: {spent:.0f} s")
+
+
+# ─── pinyin-pro ──────────────────────────────────────────────────────────────
+
+def part_library(a):
+    texts = used_texts(a.limit)
+    r = subprocess.run(["node", str(ROOT / "scripts" / "node" / "pinyin_pro_batch.js"), a.node, "modern"],
+                       input="\n".join(texts) + "\n", capture_output=True, text=True, encoding="utf-8", check=True)
+    rows = [json.loads(x) for x in r.stdout.splitlines()]
+    assert len(rows) == len(texts), (len(rows), len(texts))
+    save("pp_modern.json", dict(zip(texts, rows)))
+    log(f"pinyin-pro: {len(texts)} sentences")
+
+
+# ─── score ───────────────────────────────────────────────────────────────────
+
+def load_cedict():
+    z = fetch(CEDICT_URL, SRC / "cedict.zip")
+    ced = defaultdict(list)
+    with zipfile.ZipFile(z) as f:
+        name = next(n for n in f.namelist() if n.endswith(".u8") or n.endswith(".txt"))
+        lines = f.read(name).decode("utf-8").splitlines()
+    for line in lines:
+        if line.startswith("#") or "[" not in line:
+            continue
+        head, rest = line.split(" ", 2)[1], line.split("[", 1)[1].split("]", 1)[0]
+        syl = [canon(x) for x in rest.split()]
+        if len(syl) == len(head) and syl not in ced[head]:
+            ced[head].append(syl)
+    return ced, sha256(z)
+
+
+def with_rules(t, i, p):
+    c = t[i]
+    if c == "着" and i >= 2 and t[i - 1] == "穿" and t[i - 2] == "的":
+        return p
+    if c == "着" and (i + 1 >= len(t) or t[i + 1] in PUNCT):
+        return p
+    return rule(t, i, p) or p
+
+
+def ok(p, gold):
+    return p in gold or (bool(p) and any(p[:-1] == x[:-1] and "5" in (p[-1], x[-1]) for x in gold))
+
+
+class Pipeline:
+    def __init__(self, ced, lib):
+        self.ced, self.lib = ced, lib
+
+    def resolve(self, t, words, poss, model):
+        """The app's reading of every character of t."""
+        out, lib, at = [None] * len(t), self.lib[t]["v"], 0
+
+        def single(i, c, pos):
+            R = [x[0] for x in self.ced.get(c, [])]
+            if len(R) == 1:
+                return R[0]
+            if R:
+                if c in POS_RULES and pos in PARTICLE and POS_RULES[c] in R:
+                    return POS_RULES[c]
+                m = model.get((t, i))
+                if m and m in R:
+                    return m
+                if lib[i] in R:
+                    return lib[i]
+                return R[0]
+            return model.get((t, i)) or lib[i]
+
+        for w, pos in zip(words, poss):
+            R = self.ced.get(w)
+            if len(w) == 1:
+                out[at] = single(at, w, pos)
+            elif R:
+                if len(R) == 1:
+                    r = R[0]
+                else:
+                    span = lib[at:at + len(w)]
+                    r = span if span in R else R[0]
+                out[at:at + len(w)] = r
+            else:
+                for k, c in enumerate(w):
+                    out[at + k] = single(at + k, c, pos)
+            at += len(w)
+        return out
+
+
+def pct(a, n):
+    return f"{100 * a / max(1, n):.2f}%"
+
+
+def part_score(a):
+    texts, items = load_everyday(a.limit)
+    ced, ced_hash = load_cedict()
+    cpp = defaultdict(set)
+    for line in fetch(CPP_URL, SRC / "cpp_polyphonic_chars.txt").read_text(encoding="utf-8").splitlines():
+        if "\t" in line:
+            c, p = line.split("\t")
+            cpp[c].add(canon(p))
+    lib = json.loads((OUT / "pp_modern.json").read_text(encoding="utf-8"))
+    times = json.loads((OUT / "times.json").read_text(encoding="utf-8")) if (OUT / "times.json").exists() else {}
+
+    segs = {}
+    words_pp = {}
+    for t, o in lib.items():
+        ws, at = [], 0
+        while at < len(t):
+            n = o["w"][at] or 1
+            ws.append(t[at:at + n])
+            at += n
+        words_pp[t] = [ws, [None] * len(ws)]
+    for path in sorted(OUT.glob("words_*.json")):
+        segs[path.stem[len("words_"):]] = json.loads(path.read_text(encoding="utf-8"))
+    segs["pinyin-pro words"] = words_pp
+
+    models = {"no model": {}, "g2pW v3": {}}
+    for k, i, gold, g2pw in items:
+        t, c = texts[k], texts[k][i]
+        if len(cpp.get(c, ())) > 1:
+            models["g2pW v3"][(t, i)] = g2pw
+        elif c in cpp:
+            models["g2pW v3"][(t, i)] = next(iter(cpp[c]))
+    for path in sorted(OUT.glob("g2p_*.json")):
+        g = json.loads(path.read_text(encoding="utf-8"))
+        models[path.stem[len("g2p_"):]] = {(t, i): r for t, rs in g.items() for i, r in enumerate(rs) if r}
+
+    pipe = Pipeline(ced, lib)
+    preds, results = {}, {}
+    for sname, seg in segs.items():
+        for mname, model in models.items():
+            cache, sc, got = {}, {"cpp": [0, 0], "other": [0, 0]}, []
+            for k, i, gold, _ in items:
+                t = texts[k]
+                if t not in seg or t not in lib:
+                    got.append(None)
+                    continue
+                if t not in cache:
+                    cache[t] = pipe.resolve(t, *seg[t], model)
+                p = with_rules(t, i, cache[t][i])
+                got.append(p)
+                g = "cpp" if len(cpp.get(t[i], ())) > 1 else "other"
+                sc[g][0] += ok(p, gold)
+                sc[g][1] += 1
+            results[sname, mname] = sc
+            preds[sname, mname] = got
+
+    seg_names = list(segs)
+    L = ["# Pinyin through the app's pipeline: LTP Small or own-nlp words", "",
+         f"Everyday test (AISHELL-3 test transcripts, hand-corrected readings): {len({r[0] for r in items})} sentences, "
+         f"{len(items)} characters with 2+ readings. CC-CEDICT sha256 {ced_hash[:16]}.", "",
+         "Accuracy of the final reading. \"623\" = CPP's polyphones (the characters g2pW knows); \"other\" = the "
+         "other characters with 2+ readings in CC-CEDICT.", ""]
+    L += ["| words | " + " | ".join(f"{m}: 623 | {m}: other" for m in models) + " |",
+          "|---|" + "---|---|" * len(models)]
+    for s in seg_names:
+        cells = []
+        for m in models:
+            sc = results[s, m]
+            for g in ("cpp", "other"):
+                a_, n = sc[g]
+                cells.append(f"{pct(a_, n)} ({n - a_})")
+        L.append(f"| {s} | " + " | ".join(cells) + " |")
+    L += ["", "In brackets: errors. The 2026-12-17 study had LTP words + g2pW v3 at 99.44% (168 errors) and "
+          "LTP words without a model at 97.15% (849) on the 623 characters; a different CC-CEDICT release moves these a little.", ""]
+
+    if times:
+        L += ["## Time on the runner (same sentences)", "", "| system | seconds | sentences | CPUs |", "|---|---|---|---|"]
+        L += [f"| {k} | {v['seconds']} | {v['texts']} | {v['cpus']} |" for k, v in times.items()]
+        L.append("")
+
+    # Same words as LTP
+    if "LTP Small" in segs:
+        L += ["## Word splitting compared with LTP Small", "", "| words | sentences split exactly like LTP |", "|---|---|"]
+        ltp = segs["LTP Small"]
+        for s in seg_names:
+            if s == "LTP Small":
+                continue
+            seg = segs[s]
+            same = sum(t in seg and seg[t][0] == ltp[t][0] for t in ltp)
+            L.append(f"| {s} | {pct(same, len(ltp))} |")
+        L.append("")
+
+    # What changes against LTP, model by model
+    errors = ["words\tmodel\tsentence\tindex\tchar\tgold\tLTP reading\treading\tLTP words\twords"]
+    if "LTP Small" in segs:
+        L += ["## Where the reading changes against LTP words", ""]
+        for m in models:
+            base = preds["LTP Small", m]
+            L += [f"### model: {m}", "", "| words | fixed | broken | net | characters most fixed | characters most broken |",
+                  "|---|---|---|---|---|---|"]
+            for s in seg_names:
+                if s == "LTP Small" or s == "pinyin-pro words":
+                    continue
+                fixed, broken = Counter(), Counter()
+                for (k, i, gold, _), b, p in zip(items, base, preds[s, m]):
+                    if b is None or p is None:
+                        continue
+                    t = texts[k]
+                    if ok(b, gold) != ok(p, gold):
+                        (fixed if ok(p, gold) else broken)[t[i]] += 1
+                        errors.append("\t".join([s, m, t, str(i), t[i], "/".join(gold), b, p,
+                                                 " ".join(segs["LTP Small"][t][0]), " ".join(segs[s][t][0])]))
+                top = lambda c: " ".join(f"{ch} {n}" for ch, n in c.most_common(8))
+                nf, nb = sum(fixed.values()), sum(broken.values())
+                L.append(f"| {s} | {nf} | {nb} | {nf - nb:+d} | {top(fixed)} | {top(broken)} |")
+            L.append("")
+    (OUT / "errors.tsv").write_text("\n".join(errors) + "\n", encoding="utf-8")
+
+    # Examples for the first own-nlp int8 standard with own-g2p, else g2pW v3
+    pick_m = next((m for m in models if m not in ("no model", "g2pW v3")), "g2pW v3")
+    for s in seg_names:
+        if not s.startswith("own-nlp") or "int8" not in s or "LTP Small" not in segs:
+            continue
+        rows = [e.split("\t") for e in errors[1:]]
+        rows = [r for r in rows if r[0] == s and r[1] == pick_m]
+        if not rows:
+            continue
+        L += [f"## Examples: {s}, model {pick_m} (first 25 changes against LTP words)", "",
+              "| sentence | char | gold | LTP | own-nlp | LTP words | own-nlp words |", "|---|---|---|---|---|---|---|"]
+        for r in rows[:25]:
+            L.append(f"| {r[2]} | {r[4]} ({r[3]}) | {r[5]} | {r[6]} | {r[7]} | {r[8]} | {r[9]} |")
+        L.append("")
+    report = "\n".join(L) + "\n"
+    (OUT / "report.md").write_text(report, encoding="utf-8")
+    save("results.json", {f"{s} | {m}": v for (s, m), v in results.items()})
+    print(report)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("part", choices=["words", "g2p", "library", "score"])
+    ap.add_argument("--limit", type=int, default=0, help="about this many sentences (quick run)")
+    ap.add_argument("--ltp", action="store_true", help="also split with LTP Small")
+    ap.add_argument("--own", help="own-nlp pack folder")
+    ap.add_argument("--own-models", default="model.int8.onnx,model.onnx")
+    ap.add_argument("--g2p", help="own-g2p pack folder")
+    ap.add_argument("--g2p-model", default="model.int8.onnx")
+    ap.add_argument("--g2p-name", default="own-g2p int8")
+    ap.add_argument("--node", default="build/node", help="folder with pinyin-pro and @pinyin-pro/data installed")
+    ap.add_argument("--threads", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--out", help="output folder (default build/pipeline)")
+    a = ap.parse_args()
+    global OUT
+    if a.out:
+        OUT = Path(a.out).resolve()
+    {"words": part_words, "g2p": part_g2p, "library": part_library, "score": part_score}[a.part](a)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()
