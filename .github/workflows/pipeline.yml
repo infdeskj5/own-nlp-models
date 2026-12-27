@@ -44,6 +44,7 @@ jobs:
           lscpu | grep -E 'Model name|^CPU\(s\)'
       - name: Download the packs
         run: |
+          mkdir -p build/packs
           gh release download "${{ inputs.own_release }}" --pattern own-nlp-int8.zip --pattern own-nlp-fp32.zip --dir build
           unzip -o -q build/own-nlp-int8.zip -d build/packs/own-nlp
           unzip -o -q build/own-nlp-fp32.zip -d build/packs/own-nlp
