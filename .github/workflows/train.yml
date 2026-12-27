@@ -110,7 +110,11 @@ jobs:
       - name: Build the own-g2p data
         if: inputs.g2p != ''
         run: |
-          (cd build/own-g2p && python -m g2p.prepare --work ../g2p_sources --out ../g2p_data)
+          for try in 1 2 3; do  # downloads from raw.githubusercontent.com sometimes get a 503
+            (cd build/own-g2p && python -m g2p.prepare --work ../g2p_sources --out ../g2p_data) && break
+            [ "$try" = 3 ] && exit 1
+            sleep 60
+          done
           python -m onlp.g2pjoint prepare build/g2p_data
           cat build/g2p_data/stats.md >> "$GITHUB_STEP_SUMMARY"
       - name: Rebuild own-g2p v5's weights (average of four checkpoints)
