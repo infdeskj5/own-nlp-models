@@ -1,0 +1,46 @@
+name: Move artifacts into releases
+
+# Copies workflow artifacts into release assets, so they outlive the artifact retention and can be deleted.
+# items: "artifact_id release_tag asset_name.zip" groups separated by commas.
+on:
+  workflow_dispatch:
+    inputs:
+      items:
+        description: "artifact_id tag asset.zip, comma separated"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ITEMS: ${{ inputs.items }}
+    steps:
+      - name: Copy the artifacts
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra groups <<< "$ITEMS"
+          for group in "${groups[@]}"; do
+            read -r id tag asset <<< "$group"
+            echo "::group::$id -> $tag/$asset"
+            for try in 1 2 3; do
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$asset" && unzip -tq "$asset" && break
+              [ "$try" = 3 ] && exit 1
+              sleep 30
+            done
+            ls -l "$asset"
+            gh release upload "$tag" "$asset" --clobber -R "$GITHUB_REPOSITORY"
+            gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets \
+              --jq ".assets[]|select(.name==\"$asset\")|[.name,.size]|@tsv"
+            rm "$asset"
+            echo "::endgroup::"
+          done
