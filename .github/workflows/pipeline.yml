@@ -2,6 +2,7 @@ name: Pinyin through the app pipeline
 
 # Pinyin accuracy of the app's pipeline (onlp/pipeline.py) with LTP Small or own-nlp splitting the words,
 # without a polyphone model, with g2pW v3 and with own-g2p, on the hand-corrected everyday sentences.
+# Also scored: no word splitting at all, and two ways of letting the model overrule the dictionary.
 on:
   workflow_dispatch:
     inputs:
@@ -23,6 +24,9 @@ on:
       g2p_release:
         description: "Release of infdeskj5/own-g2p-model"
         default: "own-g2p-v5"
+      model_words:
+        description: "Dictionary words the polyphone model reads character by character in the _model-words score"
+        default: "都会,美的,中将,更为,为人,为了,非得"
       limit:
         description: "About this many sentences (0 = all)"
         default: "0"
@@ -98,7 +102,11 @@ jobs:
           # Gold of own-g2p-model (all its corrections), and 了 after 不/得 not forced to le5
           python -m onlp.pipeline score $a --everyday data/everyday_own-g2p.json.gz --name _own-g2p-gold > /dev/null
           python -m onlp.pipeline score $a --everyday data/everyday_own-g2p.json.gz --le-guard --name _own-g2p-gold_guard > /dev/null
+          # Dictionary words against the polyphone model (tests, not in the app)
+          python -m onlp.pipeline score $a --dict-policy words --model-words "${{ inputs.model_words }}" --name _model-words > /dev/null
+          python -m onlp.pipeline score $a --dict-policy model --name _model-wins > /dev/null
           cat build/pipeline/report.md >> "$GITHUB_STEP_SUMMARY"
+          for n in _model-words _model-wins; do sed -n '1,/^In brackets/p' "build/pipeline/report$n.md" >> "$GITHUB_STEP_SUMMARY"; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

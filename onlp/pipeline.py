@@ -21,6 +21,13 @@ study's hand-corrected readings. Scores are split into CPP's 623 polyphones and 
   python -m onlp.pipeline library --node build/node                -> build/pipeline/pp_modern.jsonl
   python -m onlp.pipeline score [--everyday F] [--le-guard] [--name N] -> build/pipeline/report{N}.md, errors{N}.tsv
 
+--dict-policy (a test, not in the app): how a word the dictionary knows meets the polyphone model.
+  app    the dictionary's reading wins (the app today)
+  words  as app, but the words of --model-words are read character by character (the model decides)
+  model  in every word, the model's reading of a character wins when it is one of that character's readings
+The report always has a "no words" row: every character is its own word, without part of speech, so the
+model decides every character it knows (pinyin-pro the others).
+
 --le-guard (a test, not in the app): 了 right after 不 or 得 (V不了, V得了: liǎo) is not forced to le5 by its
 particle tag; the model, else pinyin-pro, decides.
 """
@@ -236,8 +243,9 @@ def ok(p, gold):
 
 
 class Pipeline:
-    def __init__(self, ced, lib, le_guard=False):
+    def __init__(self, ced, lib, le_guard=False, policy="app", model_words=()):
         self.ced, self.lib, self.le_guard = ced, lib, le_guard
+        self.policy, self.model_words = policy, set(model_words)
 
     def particle(self, t, i, pos):
         if pos not in PARTICLE:
@@ -264,7 +272,7 @@ class Pipeline:
             return model.get((t, i)) or lib[i]
 
         for w, pos in zip(words, poss):
-            R = self.ced.get(w)
+            R = None if self.policy == "words" and w in self.model_words else self.ced.get(w)
             if len(w) == 1:
                 out[at] = single(at, w, pos)
             elif R:
@@ -274,6 +282,11 @@ class Pipeline:
                     span = lib[at:at + len(w)]
                     r = span if span in R else R[0]
                 out[at:at + len(w)] = r
+                if self.policy == "model":
+                    for k, c in enumerate(w):
+                        m = model.get((t, at + k))
+                        if m and m != r[k] and m in [x[0] for x in self.ced.get(c, [])]:
+                            out[at + k] = m
             else:
                 for k, c in enumerate(w):
                     out[at + k] = single(at + k, c, pos)
@@ -309,6 +322,7 @@ def part_score(a):
     for path in sorted(OUT.glob("words_*.json")):
         segs[path.stem[len("words_"):]] = json.loads(path.read_text(encoding="utf-8"))
     segs["pinyin-pro words"] = words_pp
+    segs["no words (characters)"] = {t: [list(t), [None] * len(t)] for t in lib}
 
     models = {"no model": {}, "g2pW v3": {}}
     for k, i, gold, g2pw in items:
@@ -321,7 +335,8 @@ def part_score(a):
         g = json.loads(path.read_text(encoding="utf-8"))
         models[path.stem[len("g2p_"):]] = {(t, i): r for t, rs in g.items() for i, r in enumerate(rs) if r}
 
-    pipe = Pipeline(ced, lib, a.le_guard)
+    model_words = [w for w in (a.model_words or "").split(",") if w]
+    pipe = Pipeline(ced, lib, a.le_guard, a.dict_policy, model_words)
     preds, results = {}, {}
     for sname, seg in segs.items():
         for mname, model in models.items():
@@ -343,7 +358,9 @@ def part_score(a):
 
     seg_names = list(segs)
     L = ["# Pinyin through the app's pipeline: LTP Small or own-nlp words", "",
-         f"Test `{everyday.name}`" + (", 了 after 不/得 not forced to le5 (--le-guard)" if a.le_guard else ", the app's rules") + ".", "",
+         f"Test `{everyday.name}`" + (", 了 after 不/得 not forced to le5 (--le-guard)" if a.le_guard else ", the app's rules")
+         + {"app": "", "words": f"; the model reads these words character by character: {' '.join(model_words)}",
+            "model": "; the model's reading wins inside dictionary words too"}[a.dict_policy] + ".", "",
          f"Everyday test (AISHELL-3 test transcripts, hand-corrected readings): {len({r[0] for r in items})} sentences, "
          f"{len(items)} characters with 2+ readings. CC-CEDICT sha256 {ced_hash[:16]}.", "",
          "Accuracy of the final reading. \"623\" = CPP's polyphones (the characters g2pW knows); \"other\" = the "
@@ -387,7 +404,7 @@ def part_score(a):
             L += [f"### model: {m}", "", "| words | fixed | broken | net | characters most fixed | characters most broken |",
                   "|---|---|---|---|---|---|"]
             for s in seg_names:
-                if s == "LTP Small" or s == "pinyin-pro words":
+                if s in ("LTP Small", "pinyin-pro words", "no words (characters)"):
                     continue
                 fixed, broken = Counter(), Counter()
                 for (k, i, gold, _), b, p in zip(items, base, preds[s, m]):
@@ -442,6 +459,9 @@ def main():
     ap.add_argument("--out", help="output folder (default build/pipeline)")
     ap.add_argument("--everyday", help="score: test file (default data/everyday.json.gz)")
     ap.add_argument("--le-guard", action="store_true", help="score: 了 after 不/得 is not forced to le5")
+    ap.add_argument("--dict-policy", choices=["app", "words", "model"], default="app",
+                    help="score: dictionary words against the model (see above)")
+    ap.add_argument("--model-words", help="score, --dict-policy words: comma-separated words")
     ap.add_argument("--name", default="", help="score: suffix of the report, errors and results files")
     a = ap.parse_args()
     global OUT
