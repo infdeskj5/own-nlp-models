@@ -6,7 +6,7 @@ Replays Popup OCR's PinyinConverter the way the 2026-12-17 pinyin study did (its
   words      the segmenter's words and their part of speech
   dictionary CC-CEDICT stands in for the app's dictionaries: a word with one reading takes it
   particles  了 着 过 得 tagged as a particle are read le5 zhe5 guo5 de5
-             (LTP's tag "u"; own-nlp's UD XPOS AS, DEC, DEV or UH)
+             (tag "u" of LTP, LAC (own-ws pos_lac) and jieba; own-nlp's UD XPOS AS, DEC, DEV or UH)
   model      for one-character words with 2+ readings, and for characters of words the dictionary lacks:
              none, g2pW v3 (its answers from the study, only CPP's 623 characters) or own-g2p
   library    pinyin-pro + "modern" dictionary, if its reading is one of the dictionary's
@@ -51,7 +51,6 @@ OWN_G2P_INFER = f"https://raw.githubusercontent.com/infdeskj5/own-g2p-model/{OWN
 PUNCT = "，。？！、；：,.?!;:…—“”\"'（）()"
 PARTICLE = {"u", "AS", "DEC", "DEV", "UH"}
 POS_RULES = {"得": "de5", "了": "le5", "着": "zhe5", "过": "guo5"}
-STDS = ("pku", "msr", "ud")
 
 
 def canon(p):
@@ -108,17 +107,37 @@ def run_ltp(texts, batch=32):
 
 
 def run_own(pack, model, texts, threads):
+    """Every word-splitting head of an own-nlp or own-ws pack, with the part of speech the particle rule reads:
+    LAC's tags (u = particle) for the LAC head, UD XPOS for the others."""
     from .infer import Analyzer
     an = Analyzer(pack, model, threads)
     t0 = time.time()
     scores = an.scores_of(texts)
     spent = time.time() - t0
-    out = {std: {} for std in STDS}
+    stds = [t[4:] for t in an.tasks if t.startswith("cws_")]
+    out = {std: {} for std in stds}
     for t, s in zip(texts, scores):
-        for std in STDS:
+        for std in stds:
             w = an.words(t, s, std)
-            out[std][t] = [w, an.pos(w, s, "xpos_ud")]
+            tagset = "pos_lac" if std == "lac" and "pos_lac" in an.tasks else "xpos_ud"
+            out[std][t] = [w, an.pos(w, s, tagset)]
     return out, spent
+
+
+def run_jieba(texts):
+    """jieba 0.42.1 with part of speech (posseg); its particle tags (ul 了, uz 着, ug 过, ud 得, uj 的, uv 地) -> u."""
+    import jieba.posseg as pseg
+    t0 = time.time()
+    out = {}
+    for t in texts:
+        pairs = pseg.lcut(t)
+        w = [x.word for x in pairs]
+        if "".join(w) != t:
+            w, p = list(t), ["x"] * len(t)
+        else:
+            p = ["u" if x.flag.startswith("u") else x.flag for x in pairs]
+        out[t] = [w, p]
+    return out, time.time() - t0
 
 
 def part_words(a):
@@ -129,15 +148,20 @@ def part_words(a):
         save("words_LTP Small.json", res)
         record_time("LTP Small", spent, len(texts))
         log(f"LTP Small: {spent:.0f} s")
+    if a.jieba:
+        res, spent = run_jieba(texts)
+        save("words_jieba.json", res)
+        record_time("jieba", spent, len(texts))
+        log(f"jieba: {spent:.0f} s")
     for model in a.own_models.split(","):
         if not a.own:
             break
         tag = "int8" if "int8" in model else "fp16" if "fp16" in model else "fp32"
         res, spent = run_own(a.own, model, texts, a.threads)
         for std, words in res.items():
-            save(f"words_own-nlp {std} {tag}.json", words)
-        record_time(f"own-nlp {tag}", spent, len(texts))
-        log(f"own-nlp {tag}: {spent:.0f} s")
+            save(f"words_{a.own_name} {std} {tag}.json", words)
+        record_time(f"{a.own_name} {tag}", spent, len(texts))
+        log(f"{a.own_name} {tag}: {spent:.0f} s")
 
 
 # ─── own-g2p ─────────────────────────────────────────────────────────────────
@@ -405,7 +429,9 @@ def main():
     ap.add_argument("part", choices=["words", "g2p", "library", "score"])
     ap.add_argument("--limit", type=int, default=0, help="about this many sentences (quick run)")
     ap.add_argument("--ltp", action="store_true", help="also split with LTP Small")
-    ap.add_argument("--own", help="own-nlp pack folder")
+    ap.add_argument("--own", help="own-nlp or own-ws pack folder")
+    ap.add_argument("--own-name", default="own-nlp", help="name of --own in the report (own-nlp, own-ws, ...)")
+    ap.add_argument("--jieba", action="store_true", help="also split with jieba")
     ap.add_argument("--own-models", default="model.int8.onnx,model.onnx")
     ap.add_argument("--g2p", help="own-g2p pack folder")
     ap.add_argument("--joint", help="g2p: read with the reading head of this joint own-nlp pack instead")
