@@ -106,9 +106,10 @@ class Analyzer:
                     out[k][task][a:a + len(s)] = r[b, 1:1 + len(s)]
         return out
 
-    def readings_of(self, texts, batch=32):
-        """For each text, one reading per character (None where readings.json has none)."""
-        out, pieces = [], []
+    def readings_of(self, texts, batch=32, probs=False):
+        """For each text, one reading per character (None where readings.json has none). probs: also, for each text,
+        {position: {reading: probability}} (softmax over the character's readings) of the characters the model decides."""
+        out, pieces, P = [], [], [{} for _ in texts]
         for k, t in enumerate(texts):
             one = [self.readings.get(c) for c in t]
             out.append([r[0] if r and len(r) == 1 else None for r in one])
@@ -129,8 +130,12 @@ class Analyzer:
                 for j, c in enumerate(s):
                     cols = self.columns.get(c)
                     if cols is not None:
-                        out[k][a + j] = self.labels["reading"][cols[int(r[b, j + 1, cols].argmax())]]
-        return out
+                        z = r[b, j + 1, cols]
+                        out[k][a + j] = self.labels["reading"][cols[int(z.argmax())]]
+                        if probs:
+                            e = np.exp(z - z.max())
+                            P[k][a + j] = {p: round(float(x), 5) for p, x in zip(self.readings[c], e / e.sum())}
+        return (out, P) if probs else out
 
     def words(self, text, scores, std="pku"):
         task = f"cws_{std}"

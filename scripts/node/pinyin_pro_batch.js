@@ -17,7 +17,7 @@ function numbered(p) {
   }
   return out.normalize("NFC").replace("ü", "v") + tone;
 }
-for (const text of require("fs").readFileSync(0, "utf8").split("\n")) {
+for (const text of require("fs").readFileSync(0, "utf8").split(/\r?\n/)) {
   if (!text) continue;
   const v = Array(text.length).fill(null), w = Array(text.length).fill(1);
   let at = 0;

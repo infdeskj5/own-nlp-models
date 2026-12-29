@@ -13,13 +13,23 @@ Replays Popup OCR's PinyinConverter the way the 2026-12-17 pinyin study did (its
   fallback   the dictionary's first reading
   rules      the context rules (pinyin_rules.py, as PinyinRules.kt)
 
-Test: data/everyday.json.gz, every character with 2+ readings in the AISHELL-3 test transcripts, with the
-study's hand-corrected readings. Scores are split into CPP's 623 polyphones and the other characters.
+Tests (--tests; words, g2p and library cover all of them, score reads one: --everyday):
+  data/everyday.json.gz  every character with 2+ readings in the AISHELL-3 test transcripts, with the study's
+                         hand-corrected readings
+  data/cpp_test.json.gz  CPP's test set (g2pM, Apache-2.0) with own-g2p-fine's corrections, one character a sentence
+  data/names_test.json.gz own-g2p-fine's surname test (g2p/names.py test templates)
+The last two come from own-g2p-fine's build/data: python -m onlp.pipeline tests --g2p-data <own-g2p-fine>/build/data
+Scores are split into CPP's 623 polyphones and the other characters.
 
   python -m onlp.pipeline words --ltp --own build/packs/own-nlp   -> build/pipeline/words_*.json
   python -m onlp.pipeline g2p --g2p build/packs/own-g2p            -> build/pipeline/g2p_*.json
   python -m onlp.pipeline library --node build/node                -> build/pipeline/pp_modern.jsonl
   python -m onlp.pipeline score [--everyday F] [--le-guard] [--name N] -> build/pipeline/report{N}.md, errors{N}.tsv
+
+g2p_*.json: {sentence: {"r": [reading per character], "p": {position: {reading: probability}}}} (older files: the
+list of readings only). score --baseline "words|model" tests every other segmenter (same model) and every other
+model (same words) against that pair: McNemar (exact, on the characters only one of the two gets right) and a
+paired bootstrap over sentences (95% interval of the difference in errors).
 
 --dict-policy (a test, not in the app): how a word the dictionary knows meets the polyphone model.
   app    the dictionary's reading wins (the app today)
@@ -50,6 +60,9 @@ from .pinyin_rules import rule
 OUT = ROOT / "build" / "pipeline"
 SRC = ROOT / "build" / "sources"
 EVERYDAY = ROOT / "data" / "everyday.json.gz"
+CPP_TEST = ROOT / "data" / "cpp_test.json.gz"
+NAMES_TEST = ROOT / "data" / "names_test.json.gz"
+TESTS = "data/everyday.json.gz,data/cpp_test.json.gz,data/names_test.json.gz"
 CEDICT_URL = "https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.zip"  # not versioned: its hash is logged
 CPP_URL = "https://raw.githubusercontent.com/GitYCC/g2pW/b9328ce8129c4717a70f16a2688542a0197541dd/cpp_dataset/POLYPHONIC_CHARS.txt"
 LTP_REPO, LTP_REVISION = "LTP/small", "dea87bf0da3c5d054bbd426a78d7fa9efd347799"  # the revision the app exported
@@ -75,9 +88,26 @@ def load_everyday(limit=0, path=None):
     return texts, items
 
 
-def used_texts(limit):
-    texts, items = load_everyday(limit)
-    return [texts[k] for k in sorted({r[0] for r in items})]
+def test_title(path):
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return json.load(f).get("title", "Everyday test (AISHELL-3 test transcripts, hand-corrected readings)")
+
+
+def test_files(a):
+    files = [Path(x) if Path(x).is_absolute() else ROOT / x for x in (a.tests or TESTS).split(",") if x]
+    return [f for f in files if f.exists()]
+
+
+def used_texts(limit, files=None):
+    """The sentences of every test file, once each."""
+    seen, out = set(), []
+    for f in files or [EVERYDAY]:
+        texts, items = load_everyday(limit, f)
+        for k in sorted({r[0] for r in items}):
+            if texts[k] not in seen:
+                seen.add(texts[k])
+                out.append(texts[k])
+    return out
 
 
 def save(name, obj):
@@ -192,7 +222,7 @@ def run_stanza(texts, model_dir, batch=500):
 
 
 def part_words(a):
-    texts = used_texts(a.limit)
+    texts = used_texts(a.limit, test_files(a))
     log(f"{len(texts)} sentences")
     if a.ltp:
         res, spent = run_ltp(texts)
@@ -228,14 +258,14 @@ def part_words(a):
 # ─── own-g2p ─────────────────────────────────────────────────────────────────
 
 def part_g2p(a):
+    texts = used_texts(a.limit, test_files(a))
     if a.joint:  # the reading head of a joint own-nlp pack (onlp/g2pjoint.py)
         from .infer import Analyzer
-        texts = used_texts(a.limit)
         an = Analyzer(a.joint, a.g2p_model, a.threads)
         t0 = time.time()
-        readings = an.readings_of(texts)
+        readings, probs = an.readings_of(texts, probs=True)
         spent = time.time() - t0
-        save(f"g2p_{a.g2p_name}.json", dict(zip(texts, readings)))
+        save(f"g2p_{a.g2p_name}.json", {t: {"r": r, "p": p} for t, r, p in zip(texts, readings, probs)})
         record_time(a.g2p_name, spent, len(texts))
         log(f"{a.g2p_name}: {spent:.0f} s")
         return
@@ -243,12 +273,22 @@ def part_g2p(a):
     spec = importlib.util.spec_from_file_location("own_g2p_infer", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    texts = used_texts(a.limit)
     g = mod.G2P(a.g2p, a.g2p_model, a.threads)
+    np = mod.np
+
+    def pick(c, cols, z):  # the reading (argmax, as readings_of) and the softmax over the character's readings
+        e = np.exp(z[cols] - z[cols].max())
+        e = e / e.sum()
+        return g.labels[cols[int(np.argmax(z[cols]))]], {p: round(float(x), 5) for p, x in zip(g.readings[c], e)}
+
     t0 = time.time()
-    readings = g.readings_of(texts)
+    rows = g._run(texts, pick)
     spent = time.time() - t0
-    save(f"g2p_{a.g2p_name}.json", dict(zip(texts, readings)))
+    out = {}
+    for t, row in zip(texts, rows):
+        out[t] = {"r": [x[0] if isinstance(x, tuple) else x for x in row],
+                  "p": {i: x[1] for i, x in enumerate(row) if isinstance(x, tuple)}}
+    save(f"g2p_{a.g2p_name}.json", out)
     record_time(a.g2p_name, spent, len(texts))
     log(f"{a.g2p_name}: {spent:.0f} s")
 
@@ -256,13 +296,43 @@ def part_g2p(a):
 # ─── pinyin-pro ──────────────────────────────────────────────────────────────
 
 def part_library(a):
-    texts = used_texts(a.limit)
+    texts = used_texts(a.limit, test_files(a))
     r = subprocess.run(["node", str(ROOT / "scripts" / "node" / "pinyin_pro_batch.js"), a.node, "modern"],
                        input="\n".join(texts) + "\n", capture_output=True, text=True, encoding="utf-8", check=True)
     rows = [json.loads(x) for x in r.stdout.splitlines()]
     assert len(rows) == len(texts), (len(rows), len(texts))
+    bad = 0
+    for k, (t, row) in enumerate(zip(texts, rows)):
+        if len(row["v"]) != len(t):  # JavaScript counts a character outside the BMP twice: no pinyin-pro there
+            rows[k] = {"v": [None] * len(t), "w": [1] * len(t)}
+            bad += 1
     save("pp_modern.json", dict(zip(texts, rows)))
-    log(f"pinyin-pro: {len(texts)} sentences")
+    log(f"pinyin-pro: {len(texts)} sentences ({bad} without pinyin-pro: characters outside the BMP)")
+
+
+# ─── test files from own-g2p-fine ────────────────────────────────────────────
+
+def write_test(path, title, source, texts, items):
+    raw = json.dumps({"title": title, "source": source, "texts": texts, "items": items}, ensure_ascii=False)
+    with open(path, "wb") as f, gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as z:
+        z.write(raw.encode("utf-8"))
+
+
+def part_tests(a):
+    src = Path(a.g2p_data)
+    for name, out, title in [
+            ("test_cpp", CPP_TEST, "CPP test (g2pM's CPP test set, Apache-2.0, with own-g2p-fine's corrections; one labelled character a sentence)"),
+            ("test_names", NAMES_TEST, "Surname test (own-g2p-fine g2p/names.py test templates; only the surname is labelled)")]:
+        texts, items, index = [], [], {}
+        for line in (src / f"{name}.jsonl").read_text(encoding="utf-8").splitlines():
+            r = json.loads(line)
+            k = index.setdefault(r["text"], len(texts))
+            if k == len(texts):
+                texts.append(r["text"])
+            for i, gold in r["labels"]:
+                items.append([k, i, [canon(x) for x in gold.split("|")], None])
+        write_test(out, title, a.source or str(src), texts, items)
+        log(f"{out.name}: {len(texts)} sentences, {len(items)} labels")
 
 
 # ─── score ───────────────────────────────────────────────────────────────────
@@ -355,6 +425,7 @@ def pct(a, n):
 def part_score(a):
     everyday = Path(a.everyday).resolve() if a.everyday else EVERYDAY
     texts, items = load_everyday(a.limit, everyday)
+    title = test_title(everyday)
     ced, ced_hash = load_cedict()
     cpp = defaultdict(set)
     for line in fetch(CPP_URL, SRC / "cpp_polyphonic_chars.txt").read_text(encoding="utf-8").splitlines():
@@ -378,16 +449,27 @@ def part_score(a):
     segs["pinyin-pro words"] = words_pp
     segs["no words (characters)"] = {t: [list(t), [None] * len(t)] for t in lib}
 
-    models = {"no model": {}, "g2pW v3": {}}
-    for k, i, gold, g2pw in items:
-        t, c = texts[k], texts[k][i]
-        if len(cpp.get(c, ())) > 1:
-            models["g2pW v3"][(t, i)] = g2pw
-        elif c in cpp:
-            models["g2pW v3"][(t, i)] = next(iter(cpp[c]))
+    models = {"no model": {}}
+    if any(r[3] for r in items):  # g2pW v3's answers exist for the everyday test only
+        models["g2pW v3"] = {}
+        for k, i, gold, g2pw in items:
+            t, c = texts[k], texts[k][i]
+            if len(cpp.get(c, ())) > 1:
+                models["g2pW v3"][(t, i)] = g2pw
+            elif c in cpp:
+                models["g2pW v3"][(t, i)] = next(iter(cpp[c]))
+    probs = {}
     for path in sorted(OUT.glob("g2p_*.json")):
         g = json.loads(path.read_text(encoding="utf-8"))
-        models[path.stem[len("g2p_"):]] = {(t, i): r for t, rs in g.items() for i, r in enumerate(rs) if r}
+        name = path.stem[len("g2p_"):]
+        models[name], probs[name] = {}, {}
+        for t, v in g.items():
+            rs = v["r"] if isinstance(v, dict) else v
+            models[name].update({(t, i): r for i, r in enumerate(rs) if r})
+            if isinstance(v, dict):
+                probs[name].update({(t, int(i)): d for i, d in v["p"].items()})
+        if not probs[name]:
+            del probs[name]
 
     mw = a.model_words or ""
     if mw.endswith(".tsv"):  # onlp/mine_words.py output: first column, after the header
@@ -421,8 +503,8 @@ def part_score(a):
          + {"app": "", "words": f"; the model reads {len(model_words)} words character by character ({mw}): "
                               f"{' '.join(model_words[:40])}{' ...' if len(model_words) > 40 else ''}",
             "model": "; the model's reading wins inside dictionary words too"}[a.dict_policy] + ".", "",
-         f"Everyday test (AISHELL-3 test transcripts, hand-corrected readings): {len({r[0] for r in items})} sentences, "
-         f"{len(items)} characters with 2+ readings. CC-CEDICT sha256 {ced_hash[:16]}.", "",
+         f"{title}: {len({r[0] for r in items})} sentences, "
+         f"{len(items)} labelled characters. CC-CEDICT sha256 {ced_hash[:16]}.", "",
          "Accuracy of the final reading. \"623\" = CPP's polyphones (the characters g2pW knows); \"other\" = the "
          "other characters with 2+ readings in CC-CEDICT.", ""]
     L += ["| words | " + " | ".join(f"{m}: 623 | {m}: other" for m in models) + " |",
@@ -436,7 +518,15 @@ def part_score(a):
                 cells.append(f"{pct(a_, n)} ({n - a_})")
         L.append(f"| {s} | " + " | ".join(cells) + " |")
     L += ["", "In brackets: errors. The 2026-12-17 study had LTP words + g2pW v3 at 99.44% (168 errors) and "
-          "LTP words without a model at 97.15% (849) on the 623 characters; a different CC-CEDICT release moves these a little.", ""]
+          "LTP words without a model at 97.15% (849) on the 623 characters of the everyday test; a different CC-CEDICT "
+          "release moves these a little.", ""]
+    summary = list(L)
+    sig = {}
+    if a.baseline:
+        sig_lines, sig = significance(a.baseline, items, texts, cpp, preds, results, seg_names, list(models))
+        L += sig_lines
+        summary += sig_lines
+    L += confidence(items, texts, probs)
 
     if times:
         L += ["## Time on the runner (same sentences)", "", "| system | seconds | sentences | CPUs |", "|---|---|---|---|"]
@@ -498,12 +588,97 @@ def part_score(a):
     report = "\n".join(L) + "\n"
     (OUT / f"report{a.name}.md").write_text(report, encoding="utf-8")
     save(f"results{a.name}.json", {f"{s} | {m}": v for (s, m), v in results.items()})
+    save(f"significance{a.name}.json", sig)
+    (OUT / f"summary{a.name}.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
     print(report)
+
+
+def mcnemar(b, c):
+    """Exact two-sided McNemar p-value: b and c are the characters only one of the two systems gets right."""
+    from math import comb
+    n = b + c
+    if n == 0:
+        return 1.0
+    return min(1.0, 2 * sum(comb(n, i) for i in range(min(b, c) + 1)) / 2 ** n)
+
+
+def significance(baseline, items, texts, cpp, preds, results, seg_names, models, resamples=2000):
+    """Every other segmenter with the baseline's model and every other model with the baseline's words,
+    against the baseline pair; on CPP's 623 characters and on all the labelled characters."""
+    import numpy as np
+    s0, _, m0 = baseline.partition("|")
+    s0, m0 = s0.strip(), m0.strip()
+    if (s0, m0) not in preds:
+        return [f"## Significance: baseline {s0} + {m0} not in this run", ""], {}
+    group = np.array([len(cpp.get(texts[k][i], ())) > 1 for k, i, _, _ in items])
+    sent = np.array([k for k, _, _, _ in items])
+
+    def right(key):
+        return np.array([-1 if p is None else int(ok(p, gold)) for p, (_, _, gold, _) in zip(preds[key], items)])
+
+    base = right((s0, m0))
+    cells = [(s, m0) for s in seg_names if s != s0] + [(s0, m) for m in models if m != m0]
+    rng = np.random.default_rng(13)
+    out, L = {}, [f"## Significance against {s0} words + {m0}", "",
+                  "Δ: errors of the row minus the baseline's (negative = fewer errors). b / c: characters only the "
+                  "baseline / only the row gets right. p: exact McNemar test. 95%: paired bootstrap over sentences "
+                  f"({resamples} resamples), interval of Δ. Baseline errors: "
+                  + ", ".join(f"{'623' if g == 'cpp' else g} {n - k}" for g, (k, n) in results[s0, m0].items()) + ".", "",
+                  "| words | model | 623: Δ | b / c | p | 95% | all: Δ | b / c | p | 95% |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for key in cells:
+        other = right(key)
+        cells_md, rec = [], {}
+        for gname, gmask in (("623", group), ("all", np.ones_like(group))):
+            mask = gmask & (base >= 0) & (other >= 0)
+            b = int(((base == 1) & (other == 0) & mask).sum())
+            c = int(((base == 0) & (other == 1) & mask).sum())
+            d = np.zeros(len(texts))
+            np.add.at(d, sent[mask], (base[mask] - other[mask]).astype(float))  # +1 where the row is wrong and the baseline right
+            nz = np.unique(sent[mask])
+            dv = d[nz]
+            sums = []
+            for _ in range(resamples // 100):
+                idx = rng.integers(0, len(dv), (100, len(dv)))
+                sums.append(dv[idx].sum(1))
+            sums = np.concatenate(sums) if len(dv) else np.zeros(1)
+            lo, hi = np.percentile(sums, [2.5, 97.5])
+            p = mcnemar(b, c)
+            rec[gname] = {"delta": b - c, "b": b, "c": c, "p": p, "ci": [float(lo), float(hi)]}
+            cells_md += [f"{b - c:+d}", f"{b} / {c}", f"{p:.3f}" if p >= 0.001 else "<0.001", f"{lo:+.0f} … {hi:+.0f}"]
+        out[f"{key[0]} | {key[1]}"] = rec
+        L.append(f"| {key[0]} | {key[1]} | " + " | ".join(cells_md) + " |")
+    L.append("")
+    return L, out
+
+
+def confidence(items, texts, probs):
+    """How often the model is right by the probability of its own reading (the model alone, not the pipeline)."""
+    if not probs:
+        return []
+    edges = [0.5, 0.8, 0.95, 0.99]
+    names = ["< 0.5", "0.5-0.8", "0.8-0.95", "0.95-0.99", ">= 0.99"]
+    L = ["## The model's confidence", "",
+         "The model's own reading of the labelled characters it decides (2+ readings in its table), by the probability "
+         "it gives that reading: characters / right.", "",
+         "| model | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+    for m, pr in probs.items():
+        n, r = Counter(), Counter()
+        for k, i, gold, _ in items:
+            d = pr.get((texts[k], i))
+            if not d:
+                continue
+            best, p = max(d.items(), key=lambda x: x[1])
+            b = sum(p >= e for e in edges)
+            n[b] += 1
+            r[b] += ok(best, gold)
+        L.append(f"| {m} | " + " | ".join(f"{n[b]} / {pct(r[b], n[b])}" if n[b] else "-" for b in range(len(names))) + " |")
+    L.append("")
+    return L
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("part", choices=["words", "g2p", "library", "score"])
+    ap.add_argument("part", choices=["words", "g2p", "library", "score", "tests"])
     ap.add_argument("--limit", type=int, default=0, help="about this many sentences (quick run)")
     ap.add_argument("--ltp", action="store_true", help="also split with LTP Small")
     ap.add_argument("--own", help="own-nlp or own-ws pack folder")
@@ -525,11 +700,15 @@ def main():
                     help="score: dictionary words against the model (see above)")
     ap.add_argument("--model-words", help="score, --dict-policy words: comma-separated words, or a .tsv of onlp/mine_words.py")
     ap.add_argument("--name", default="", help="score: suffix of the report, errors and results files")
+    ap.add_argument("--tests", default=TESTS, help="words, g2p, library: the test files whose sentences to cover")
+    ap.add_argument("--baseline", default="", help='score: "words|model" to test the others against, e.g. "jieba|own-g2p-fine-v1 int8"')
+    ap.add_argument("--g2p-data", help="tests: own-g2p-fine's build/data (test_cpp.jsonl, test_names.jsonl)")
+    ap.add_argument("--source", default="", help="tests: where the files come from (written into them)")
     a = ap.parse_args()
     global OUT
     if a.out:
         OUT = Path(a.out).resolve()
-    {"words": part_words, "g2p": part_g2p, "library": part_library, "score": part_score}[a.part](a)
+    {"words": part_words, "g2p": part_g2p, "library": part_library, "score": part_score, "tests": part_tests}[a.part](a)
 
 
 if __name__ == "__main__":
