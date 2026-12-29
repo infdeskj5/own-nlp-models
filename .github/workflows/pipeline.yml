@@ -21,12 +21,20 @@ on:
         description: "Also split with jieba"
         type: boolean
         default: true
+      lac:
+        description: "Also split with Baidu LAC (Apache-2.0)"
+        type: boolean
+        default: true
+      stanza:
+        description: "Also split with Stanza zh-hans (Apache-2.0, UD GSDSimp)"
+        type: boolean
+        default: true
       g2p_release:
         description: "Release of infdeskj5/own-g2p-model"
         default: "own-g2p-v5"
       model_words:
-        description: "Dictionary words the polyphone model reads character by character in the _model-words score"
-        default: "都会,美的,中将,更为,为人,为了,非得"
+        description: "Dictionary words the polyphone model reads character by character in the _model-words score: a .tsv of onlp/mine_words.py or comma-separated words"
+        default: "data/model_words.tsv"
       limit:
         description: "About this many sentences (0 = all)"
         default: "0"
@@ -52,6 +60,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: py310
+        with:
+          python-version: "3.10"
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
@@ -61,6 +73,13 @@ jobs:
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
           python -m pip install numpy==2.2.6 onnxruntime==1.22.0 transformers==4.57.1 ltp==4.2.14 ltp-core==0.1.4 ltp-extension==0.1.13 jieba==0.42.1
+          if [ "${{ inputs.stanza }}" = "true" ]; then python -m pip install stanza==1.15.1; fi
+          if [ "${{ inputs.lac }}" = "true" ]; then
+            # Baidu LAC only installs on old Python / PaddlePaddle: its own venv (onlp/lac_compat.py bridges the API)
+            "${{ steps.py310.outputs.python-path }}" -m venv build/lacenv
+            build/lacenv/bin/pip install -q "setuptools<70" wheel
+            build/lacenv/bin/pip install -q --no-build-isolation paddlepaddle==2.6.2 LAC==2.1.2 numpy==1.26.4
+          fi
           npm install --prefix build/node --ignore-scripts --no-audit pinyin-pro@3.29.5 @pinyin-pro/data@1.3.1
           lscpu | grep -E 'Model name|^CPU\(s\)'
       - name: Download the packs
@@ -81,14 +100,16 @@ jobs:
       - name: Quick run
         run: |
           a="--limit 200 --out build/quick"
-          python -m onlp.pipeline words $a --ltp --own build/packs/own-nlp --own-name "${{ inputs.own_name }}" ${{ inputs.jieba && '--jieba' || '' }}
+          python -m onlp.pipeline words $a --ltp --own build/packs/own-nlp --own-name "${{ inputs.own_name }}" ${{ inputs.jieba && '--jieba' || '' }} ${{ inputs.stanza && '--stanza build/stanza' || '' }}
+          if [ "${{ inputs.lac }}" = "true" ]; then build/lacenv/bin/python -m onlp.pipeline words $a --lac; fi
           python -m onlp.pipeline g2p $a --g2p build/packs/own-g2p
           python -m onlp.pipeline library $a
           python -m onlp.pipeline score $a > /dev/null
       - name: Run
         run: |
           a="--limit ${{ inputs.limit }}"
-          python -m onlp.pipeline words $a --ltp --own build/packs/own-nlp --own-name "${{ inputs.own_name }}" ${{ inputs.jieba && '--jieba' || '' }}
+          python -m onlp.pipeline words $a --ltp --own build/packs/own-nlp --own-name "${{ inputs.own_name }}" ${{ inputs.jieba && '--jieba' || '' }} ${{ inputs.stanza && '--stanza build/stanza' || '' }}
+          if [ "${{ inputs.lac }}" = "true" ]; then build/lacenv/bin/python -m onlp.pipeline words $a --lac; fi
           python -m onlp.pipeline g2p $a --g2p build/packs/own-g2p
           extra="${{ inputs.g2p_extra }}"
           if [ -n "$extra" ]; then

@@ -3,7 +3,7 @@ Pinyin through the app's pipeline, with LTP Small or own-nlp splitting the words
 
 Replays Popup OCR's PinyinConverter the way the 2026-12-17 pinyin study did (its simulate_app.py):
 
-  words      the segmenter's words and their part of speech
+  words      the segmenter's words and their part of speech (LTP Small, own-nlp / own-ws, jieba, Baidu LAC, Stanza)
   dictionary CC-CEDICT stands in for the app's dictionaries: a word with one reading takes it
   particles  了 着 过 得 tagged as a particle are read le5 zhe5 guo5 de5
              (tag "u" of LTP, LAC (own-ws pos_lac) and jieba; own-nlp's UD XPOS AS, DEC, DEV or UH)
@@ -147,6 +147,50 @@ def run_jieba(texts):
     return out, time.time() - t0
 
 
+def run_lac(texts, batch=256):
+    """Baidu LAC 2.1.2 (Apache-2.0, code and model), mode lac: words with LAC's tags (u = particle).
+    Needs Python 3.10, paddlepaddle 2.6.2 and numpy 1.26 (pipeline.yml installs them in their own venv)."""
+    from . import lac_compat  # noqa: F401  (LAC on PaddlePaddle 2.6)
+    from LAC import LAC
+    lac = LAC(mode="lac")
+    t0 = time.time()
+    out = {}
+    for b in range(0, len(texts), batch):
+        part = texts[b:b + batch]
+        for t, (w, p) in zip(part, lac.run(part)):
+            if "".join(w) != t:
+                w, p = list(t), ["x"] * len(t)
+            out[t] = [list(w), list(p)]
+    return out, time.time() - t0
+
+
+def run_stanza(texts, model_dir, batch=500):
+    """Stanza (Apache-2.0) zh-hans, its default UD GSDSimp models: words and UD XPOS (AS, DEC, DEV = particles)."""
+    import stanza
+    import torch
+    torch.set_num_threads(os.cpu_count() or 2)
+    stanza.download("zh-hans", model_dir=model_dir, processors="tokenize,pos", verbose=False)
+    nlp = stanza.Pipeline("zh-hans", dir=model_dir, processors="tokenize,pos", tokenize_no_ssplit=True,
+                          use_gpu=False, download_method=None, verbose=False)
+    t0 = time.time()
+    out = {}
+    for b in range(0, len(texts), batch):
+        part = texts[b:b + batch]
+        doc = nlp("\n\n".join(part))
+        sents = doc.sentences
+        if len(sents) != len(part):  # fall back to one sentence at a time
+            sents = [nlp(t).sentences for t in part]
+            sents = [[w for s in ss for w in s.words] for ss in sents]
+        else:
+            sents = [s.words for s in sents]
+        for t, ws in zip(part, sents):
+            w, p = [x.text for x in ws], [x.xpos for x in ws]
+            if "".join(w) != t:
+                w, p = list(t), ["x"] * len(t)
+            out[t] = [w, p]
+    return out, time.time() - t0
+
+
 def part_words(a):
     texts = used_texts(a.limit)
     log(f"{len(texts)} sentences")
@@ -155,6 +199,16 @@ def part_words(a):
         save("words_LTP Small.json", res)
         record_time("LTP Small", spent, len(texts))
         log(f"LTP Small: {spent:.0f} s")
+    if a.lac:
+        res, spent = run_lac(texts)
+        save("words_Baidu LAC.json", res)
+        record_time("Baidu LAC", spent, len(texts))
+        log(f"Baidu LAC: {spent:.0f} s")
+    if a.stanza:
+        res, spent = run_stanza(texts, a.stanza)
+        save("words_Stanza.json", res)
+        record_time("Stanza", spent, len(texts))
+        log(f"Stanza: {spent:.0f} s")
     if a.jieba:
         res, spent = run_jieba(texts)
         save("words_jieba.json", res)
@@ -335,7 +389,12 @@ def part_score(a):
         g = json.loads(path.read_text(encoding="utf-8"))
         models[path.stem[len("g2p_"):]] = {(t, i): r for t, rs in g.items() for i, r in enumerate(rs) if r}
 
-    model_words = [w for w in (a.model_words or "").split(",") if w]
+    mw = a.model_words or ""
+    if mw.endswith(".tsv"):  # onlp/mine_words.py output: first column, after the header
+        lines = (ROOT / mw if not Path(mw).is_absolute() else Path(mw)).read_text(encoding="utf-8").splitlines()
+        model_words = [x.split("\t")[0] for x in lines[1:] if x.strip()]
+    else:
+        model_words = [w for w in mw.split(",") if w]
     pipe = Pipeline(ced, lib, a.le_guard, a.dict_policy, model_words)
     preds, results = {}, {}
     for sname, seg in segs.items():
@@ -359,7 +418,8 @@ def part_score(a):
     seg_names = list(segs)
     L = ["# Pinyin through the app's pipeline: LTP Small or own-nlp words", "",
          f"Test `{everyday.name}`" + (", 了 after 不/得 not forced to le5 (--le-guard)" if a.le_guard else ", the app's rules")
-         + {"app": "", "words": f"; the model reads these words character by character: {' '.join(model_words)}",
+         + {"app": "", "words": f"; the model reads {len(model_words)} words character by character ({mw}): "
+                              f"{' '.join(model_words[:40])}{' ...' if len(model_words) > 40 else ''}",
             "model": "; the model's reading wins inside dictionary words too"}[a.dict_policy] + ".", "",
          f"Everyday test (AISHELL-3 test transcripts, hand-corrected readings): {len({r[0] for r in items})} sentences, "
          f"{len(items)} characters with 2+ readings. CC-CEDICT sha256 {ced_hash[:16]}.", "",
@@ -449,6 +509,8 @@ def main():
     ap.add_argument("--own", help="own-nlp or own-ws pack folder")
     ap.add_argument("--own-name", default="own-nlp", help="name of --own in the report (own-nlp, own-ws, ...)")
     ap.add_argument("--jieba", action="store_true", help="also split with jieba")
+    ap.add_argument("--lac", action="store_true", help="also split with Baidu LAC (its own venv, see run_lac)")
+    ap.add_argument("--stanza", help="also split with Stanza zh-hans; its model folder")
     ap.add_argument("--own-models", default="model.int8.onnx,model.onnx")
     ap.add_argument("--g2p", help="own-g2p pack folder")
     ap.add_argument("--joint", help="g2p: read with the reading head of this joint own-nlp pack instead")
@@ -461,7 +523,7 @@ def main():
     ap.add_argument("--le-guard", action="store_true", help="score: 了 after 不/得 is not forced to le5")
     ap.add_argument("--dict-policy", choices=["app", "words", "model"], default="app",
                     help="score: dictionary words against the model (see above)")
-    ap.add_argument("--model-words", help="score, --dict-policy words: comma-separated words")
+    ap.add_argument("--model-words", help="score, --dict-policy words: comma-separated words, or a .tsv of onlp/mine_words.py")
     ap.add_argument("--name", default="", help="score: suffix of the report, errors and results files")
     a = ap.parse_args()
     global OUT
