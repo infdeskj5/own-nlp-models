@@ -16,8 +16,12 @@ on:
         description: "Zip prefix and report name of own_release: own-nlp or own-ws"
         default: "own-nlp"
       g2p_extra:
-        description: "Another polyphone pack to compare, owner/repo@tag (its own-g2p-int8.zip), e.g. infdeskj5/own-g2p-fine@own-g2p-fine-v1; empty = none"
+        description: "Other polyphone packs to compare, comma-separated owner/repo@tag (their own-g2p-int8.zip), e.g. infdeskj5/own-g2p-fine@own-g2p-fine-v1; empty = none"
         default: "infdeskj5/own-g2p-fine@own-g2p-fine-v1"
+      g2p_fp32:
+        description: "Also run the fp32 model of every g2p_extra pack (int8 answers change a little with the runner's CPU)"
+        type: boolean
+        default: false
       baseline:
         description: "words|model the others are tested against (McNemar, paired bootstrap)"
         default: "jieba|own-g2p-fine-v1 int8"
@@ -94,10 +98,15 @@ jobs:
           unzip -o -q "build/$n-int8.zip" -d build/packs/own-nlp
           unzip -o -q "build/$n-fp32.zip" -d build/packs/own-nlp
           extra="${{ inputs.g2p_extra }}"
-          if [ -n "$extra" ]; then
-            gh release download "${extra#*@}" -R "${extra%@*}" --pattern own-g2p-int8.zip --dir build/extra
-            unzip -o -q build/extra/own-g2p-int8.zip -d build/packs/g2p-extra
-          fi
+          for spec in ${extra//,/ }; do
+            tag="${spec#*@}"
+            gh release download "$tag" -R "${spec%@*}" --pattern own-g2p-int8.zip --dir "build/extra/$tag"
+            unzip -o -q "build/extra/$tag/own-g2p-int8.zip" -d "build/packs/extra-$tag"
+            if [ "${{ inputs.g2p_fp32 }}" = "true" ]; then
+              gh release download "$tag" -R "${spec%@*}" --pattern own-g2p-fp32.zip --dir "build/extra/$tag"
+              unzip -o -q "build/extra/$tag/own-g2p-fp32.zip" -d "build/packs/extra-$tag"
+            fi
+          done
           gh release download "${{ inputs.g2p_release }}" -R infdeskj5/own-g2p-model --pattern own-g2p-int8.zip --dir build
           unzip -o -q build/own-g2p-int8.zip -d build/packs/own-g2p
           ls -la build/packs/*
@@ -121,9 +130,13 @@ jobs:
           if [ "${{ inputs.lac }}" = "true" ]; then build/lacenv/bin/python -m onlp.pipeline words $a --lac; fi
           python -m onlp.pipeline g2p $a --g2p build/packs/own-g2p
           extra="${{ inputs.g2p_extra }}"
-          if [ -n "$extra" ]; then
-            python -m onlp.pipeline g2p $a --g2p build/packs/g2p-extra --g2p-name "${extra#*@} int8"
-          fi
+          for spec in ${extra//,/ }; do
+            tag="${spec#*@}"
+            python -m onlp.pipeline g2p $a --g2p "build/packs/extra-$tag" --g2p-name "$tag int8"
+            if [ "${{ inputs.g2p_fp32 }}" = "true" ]; then
+              python -m onlp.pipeline g2p $a --g2p "build/packs/extra-$tag" --g2p-model model.onnx --g2p-name "$tag fp32"
+            fi
+          done
           if [ "${{ inputs.joint }}" = "true" ]; then
             python -m onlp.pipeline g2p $a --joint build/packs/own-nlp --g2p-name "joint readings int8"
           fi
