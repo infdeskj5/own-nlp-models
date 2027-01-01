@@ -2,7 +2,7 @@ name: Pinyin through the app pipeline
 
 # Pinyin accuracy of the app's pipeline (onlp/pipeline.py) with LTP Small or own-nlp splitting the words,
 # without a polyphone model, with g2pW v3 and with own-g2p, on three tests: the hand-corrected everyday sentences,
-# CPP's test set and own-g2p-fine's surname test. Also scored: no word splitting at all, three ways of letting the
+# CPP's test set and own-g2p-fine's surname and place-name tests. Also scored: no word splitting at all, three ways of letting the
 # model overrule the dictionary (a fixed list of words, the model always, a learned arbiter: onlp/arbiter.py), and
 # the significance of every difference against a baseline pair.
 on:
@@ -118,7 +118,7 @@ jobs:
           if [ "${{ inputs.lac }}" = "true" ]; then build/lacenv/bin/python -m onlp.pipeline words $a --lac; fi
           python -m onlp.pipeline g2p $a --g2p build/packs/own-g2p
           python -m onlp.pipeline library $a
-          for f in data/everyday.json.gz data/cpp_test.json.gz data/names_test.json.gz; do
+          for f in data/everyday.json.gz data/cpp_test.json.gz data/names_test.json.gz data/places_test.json.gz; do
             python -m onlp.pipeline score $a --everyday "$f" --baseline "jieba|own-g2p int8" --name "_$(basename "$f" .json.gz)" > /dev/null
             python -m onlp.pipeline score $a --everyday "$f" --baseline "jieba|own-g2p int8" --dict-policy arbiter \
               --compare-policy words --model-words data/model_words.tsv --name "_$(basename "$f" .json.gz)_arbiter" > /dev/null
@@ -144,12 +144,13 @@ jobs:
             python -m onlp.pipeline g2p $a --joint build/packs/own-nlp --g2p-name "joint readings int8"
           fi
           python -m onlp.pipeline library $a
-          # Three tests; the app's policy, then dictionary words against the polyphone model (tests, not in the app)
-          for t in everyday cpp names; do
+          # Four tests; the app's policy, then dictionary words against the polyphone model (tests, not in the app)
+          for t in everyday cpp names places; do
             case $t in
               everyday) f=data/everyday.json.gz; n="" ;;
               cpp) f=data/cpp_test.json.gz; n=_cpp ;;
               names) f=data/names_test.json.gz; n=_names ;;
+              places) f=data/places_test.json.gz; n=_places ;;
             esac
             python -m onlp.pipeline score $a --everyday "$f" --baseline "$BASELINE" --name "$n" > /dev/null
             python -m onlp.pipeline score $a --everyday "$f" --baseline "$BASELINE" --dict-policy words --model-words "$MODEL_WORDS" --name "${n}_model-words" > /dev/null
@@ -161,7 +162,7 @@ jobs:
           # Gold of own-g2p-model (all its corrections), and 了 after 不/得 not forced to le5
           python -m onlp.pipeline score $a --everyday data/everyday_own-g2p.json.gz --name _own-g2p-gold > /dev/null
           python -m onlp.pipeline score $a --everyday data/everyday_own-g2p.json.gz --le-guard --name _own-g2p-gold_guard > /dev/null
-          for n in "" _model-words _arbiter _cpp _cpp_model-words _cpp_arbiter _names _names_model-words _names_arbiter _model-wins; do
+          for n in "" _model-words _arbiter _cpp _cpp_model-words _cpp_arbiter _names _names_model-words _names_arbiter _places _places_model-words _places_arbiter _model-wins; do
             cat "build/pipeline/summary$n.md" >> "$GITHUB_STEP_SUMMARY"
           done
       - uses: actions/upload-artifact@v4

@@ -18,7 +18,8 @@ Tests (--tests; words, g2p and library cover all of them, score reads one: --eve
                          hand-corrected readings
   data/cpp_test.json.gz  CPP's test set (g2pM, Apache-2.0) with own-g2p-fine's corrections, one character a sentence
   data/names_test.json.gz own-g2p-fine's surname test (g2p/names.py test templates)
-The last two come from own-g2p-fine's build/data: python -m onlp.pipeline tests --g2p-data <own-g2p-fine>/build/data
+  data/places_test.json.gz own-g2p-fine's place-name test (g2p/places.py test templates)
+The last three come from own-g2p-fine's build/data: python -m onlp.pipeline tests --g2p-data <own-g2p-fine>/build/data
 Scores are split into CPP's 623 polyphones and the other characters.
 
   python -m onlp.pipeline words --ltp --own build/packs/own-nlp   -> build/pipeline/words_*.json
@@ -66,8 +67,9 @@ SRC = ROOT / "build" / "sources"
 EVERYDAY = ROOT / "data" / "everyday.json.gz"
 CPP_TEST = ROOT / "data" / "cpp_test.json.gz"
 NAMES_TEST = ROOT / "data" / "names_test.json.gz"
+PLACES_TEST = ROOT / "data" / "places_test.json.gz"
 ARBITER_DEV = ROOT / "data" / "arbiter_dev.json.gz"
-TESTS = "data/everyday.json.gz,data/cpp_test.json.gz,data/names_test.json.gz"
+TESTS = "data/everyday.json.gz,data/cpp_test.json.gz,data/names_test.json.gz,data/places_test.json.gz"
 CEDICT_URL = "https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.zip"  # not versioned: its hash is logged
 CPP_URL = "https://raw.githubusercontent.com/GitYCC/g2pW/b9328ce8129c4717a70f16a2688542a0197541dd/cpp_dataset/POLYPHONIC_CHARS.txt"
 LTP_REPO, LTP_REVISION = "LTP/small", "dea87bf0da3c5d054bbd426a78d7fa9efd347799"  # the revision the app exported
@@ -328,6 +330,7 @@ def part_tests(a):
     for name, out, title in [
             ("test_cpp", CPP_TEST, "CPP test (g2pM's CPP test set, Apache-2.0, with own-g2p-fine's corrections; one labelled character a sentence)"),
             ("test_names", NAMES_TEST, "Surname test (own-g2p-fine g2p/names.py test templates; only the surname is labelled)"),
+            ("test_places", PLACES_TEST, "Place-name test (own-g2p-fine g2p/places.py test templates; only the place's rare readings are labelled)"),
             ("dev", ARBITER_DEV, "own-g2p-fine dev set (CPP dev and, with --names, g2p/names.py dev sentences): fits the arbiter, never a test")]:
         texts, items, index = [], [], {}
         for line in (src / f"{name}.jsonl").read_text(encoding="utf-8").splitlines():
