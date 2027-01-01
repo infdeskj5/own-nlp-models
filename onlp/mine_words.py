@@ -27,31 +27,32 @@ from .pipeline import canon, load_cedict, ok
 OUT = ROOT / "data" / "model_words.tsv"
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", nargs="+", required=True, help="own-g2p-fine build/data/*.jsonl (train, dev)")
-    ap.add_argument("--min-wrong", type=int, default=3)
-    ap.add_argument("--min-rate", type=float, default=0.10)
-    ap.add_argument("--max-len", type=int, default=4)
-    ap.add_argument("--out", default=str(OUT))
-    a = ap.parse_args()
+def single_reading_words(ced, max_len=4):
+    """CC-CEDICT words of 2..max_len characters with one reading: {word: [reading per character]}."""
+    return {w: R[0] for w, R in ced.items() if 2 <= len(w) <= max_len and len(R) == 1}
 
-    ced, ced_hash = load_cedict()
-    words = {w: R[0] for w, R in ced.items() if 2 <= len(w) <= a.max_len and len(R) == 1}
+
+def read_rows(paths):
+    """(text, {index: reading}) of own-g2p-fine jsonl files, test rows left out."""
     rows = []
-    for path in a.data:
+    for path in paths:
         for line in open(path, encoding="utf-8"):
             r = json.loads(line)
             if r["id"].split("/")[1] in ("test",):
                 continue
             rows.append((r["text"], {i: canon(p) for i, p in r["labels"]}))
+    return rows
 
+
+def count(rows, words, max_len=4):
+    """Every occurrence of a word (as a substring) with a labelled character inside, and those whose labelled
+    characters the dictionary reads wrong: (occurrences, wrong, gold readings of the wrong ones, an example)."""
     occ, wrong = Counter(), Counter()
     golds, example = defaultdict(Counter), {}
     for t, lab in rows:
         if not lab:
             continue
-        for n in range(2, a.max_len + 1):
+        for n in range(2, max_len + 1):
             for s in range(len(t) - n + 1):
                 w = t[s:s + n]
                 r = words.get(w)
@@ -67,6 +68,22 @@ def main():
                     k, p = bad[0]
                     golds[w][f"{w[k]} {p}"] += 1
                     example.setdefault(w, t)
+    return occ, wrong, golds, example
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", nargs="+", required=True, help="own-g2p-fine build/data/*.jsonl (train, dev)")
+    ap.add_argument("--min-wrong", type=int, default=3)
+    ap.add_argument("--min-rate", type=float, default=0.10)
+    ap.add_argument("--max-len", type=int, default=4)
+    ap.add_argument("--out", default=str(OUT))
+    a = ap.parse_args()
+
+    ced, ced_hash = load_cedict()
+    words = single_reading_words(ced, a.max_len)
+    rows = read_rows(a.data)
+    occ, wrong, golds, example = count(rows, words, a.max_len)
 
     keep = [w for w in wrong if wrong[w] >= a.min_wrong and wrong[w] / occ[w] >= a.min_rate]
     keep.sort(key=lambda w: (-wrong[w], w))

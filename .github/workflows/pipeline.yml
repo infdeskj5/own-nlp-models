@@ -2,8 +2,9 @@ name: Pinyin through the app pipeline
 
 # Pinyin accuracy of the app's pipeline (onlp/pipeline.py) with LTP Small or own-nlp splitting the words,
 # without a polyphone model, with g2pW v3 and with own-g2p, on three tests: the hand-corrected everyday sentences,
-# CPP's test set and own-g2p-fine's surname test. Also scored: no word splitting at all, two ways of letting the
-# model overrule the dictionary, and the significance of every difference against a baseline pair.
+# CPP's test set and own-g2p-fine's surname test. Also scored: no word splitting at all, three ways of letting the
+# model overrule the dictionary (a fixed list of words, the model always, a learned arbiter: onlp/arbiter.py), and
+# the significance of every difference against a baseline pair.
 on:
   workflow_dispatch:
     inputs:
@@ -17,14 +18,14 @@ on:
         default: "own-nlp"
       g2p_extra:
         description: "Other polyphone packs to compare, comma-separated owner/repo@tag (their own-g2p-int8.zip), e.g. infdeskj5/own-g2p-fine@own-g2p-fine-v1; empty = none"
-        default: "infdeskj5/own-g2p-fine@own-g2p-fine-v1"
+        default: "infdeskj5/own-g2p-fine@own-g2p-fine-v3b"
       g2p_fp32:
         description: "Also run the fp32 model of every g2p_extra pack (int8 answers change a little with the runner's CPU)"
         type: boolean
         default: false
       baseline:
         description: "words|model the others are tested against (McNemar, paired bootstrap)"
-        default: "jieba|own-g2p-fine-v1 int8"
+        default: "jieba|own-g2p-fine-v3b int8"
       jieba:
         description: "Also split with jieba"
         type: boolean
@@ -119,6 +120,8 @@ jobs:
           python -m onlp.pipeline library $a
           for f in data/everyday.json.gz data/cpp_test.json.gz data/names_test.json.gz; do
             python -m onlp.pipeline score $a --everyday "$f" --baseline "jieba|own-g2p int8" --name "_$(basename "$f" .json.gz)" > /dev/null
+            python -m onlp.pipeline score $a --everyday "$f" --baseline "jieba|own-g2p int8" --dict-policy arbiter \
+              --compare-policy words --model-words data/model_words.tsv --name "_$(basename "$f" .json.gz)_arbiter" > /dev/null
           done
       - name: Run
         env:
@@ -151,11 +154,14 @@ jobs:
             python -m onlp.pipeline score $a --everyday "$f" --baseline "$BASELINE" --name "$n" > /dev/null
             python -m onlp.pipeline score $a --everyday "$f" --baseline "$BASELINE" --dict-policy words --model-words "$MODEL_WORDS" --name "${n}_model-words" > /dev/null
             python -m onlp.pipeline score $a --everyday "$f" --baseline "$BASELINE" --dict-policy model --name "${n}_model-wins" > /dev/null
+            # The learned arbiter (onlp/arbiter.py), with a row for the baseline's words read with the fixed list
+            python -m onlp.pipeline score $a --everyday "$f" --baseline "$BASELINE" --dict-policy arbiter --compare-policy words \
+              --model-words "$MODEL_WORDS" --name "${n}_arbiter" > /dev/null
           done
           # Gold of own-g2p-model (all its corrections), and 了 after 不/得 not forced to le5
           python -m onlp.pipeline score $a --everyday data/everyday_own-g2p.json.gz --name _own-g2p-gold > /dev/null
           python -m onlp.pipeline score $a --everyday data/everyday_own-g2p.json.gz --le-guard --name _own-g2p-gold_guard > /dev/null
-          for n in "" _model-words _cpp _cpp_model-words _names _names_model-words _model-wins; do
+          for n in "" _model-words _arbiter _cpp _cpp_model-words _cpp_arbiter _names _names_model-words _names_arbiter _model-wins; do
             cat "build/pipeline/summary$n.md" >> "$GITHUB_STEP_SUMMARY"
           done
       - uses: actions/upload-artifact@v4

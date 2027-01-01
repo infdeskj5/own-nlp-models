@@ -35,6 +35,10 @@ paired bootstrap over sentences (95% interval of the difference in errors).
   app    the dictionary's reading wins (the app today)
   words  as app, but the words of --model-words are read character by character (the model decides)
   model  in every word, the model's reading of a character wins when it is one of that character's readings
+  arbiter  in a one-reading word, a learned arbiter (onlp/arbiter.py, data/arbiter.json) decides between the
+         dictionary's reading and the model's, from the model's probabilities and the word's record in training data
+--compare-policy P adds a row "<baseline words> (P)": the baseline pair read with policy P, so the significance
+table compares the two policies directly (e.g. the arbiter against the fixed list).
 The report always has a "no words" row: every character is its own word, without part of speech, so the
 model decides every character it knows (pinyin-pro the others).
 
@@ -62,6 +66,7 @@ SRC = ROOT / "build" / "sources"
 EVERYDAY = ROOT / "data" / "everyday.json.gz"
 CPP_TEST = ROOT / "data" / "cpp_test.json.gz"
 NAMES_TEST = ROOT / "data" / "names_test.json.gz"
+ARBITER_DEV = ROOT / "data" / "arbiter_dev.json.gz"
 TESTS = "data/everyday.json.gz,data/cpp_test.json.gz,data/names_test.json.gz"
 CEDICT_URL = "https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.zip"  # not versioned: its hash is logged
 CPP_URL = "https://raw.githubusercontent.com/GitYCC/g2pW/b9328ce8129c4717a70f16a2688542a0197541dd/cpp_dataset/POLYPHONIC_CHARS.txt"
@@ -322,7 +327,8 @@ def part_tests(a):
     src = Path(a.g2p_data)
     for name, out, title in [
             ("test_cpp", CPP_TEST, "CPP test (g2pM's CPP test set, Apache-2.0, with own-g2p-fine's corrections; one labelled character a sentence)"),
-            ("test_names", NAMES_TEST, "Surname test (own-g2p-fine g2p/names.py test templates; only the surname is labelled)")]:
+            ("test_names", NAMES_TEST, "Surname test (own-g2p-fine g2p/names.py test templates; only the surname is labelled)"),
+            ("dev", ARBITER_DEV, "own-g2p-fine dev set (CPP dev and, with --names, g2p/names.py dev sentences): fits the arbiter, never a test")]:
         texts, items, index = [], [], {}
         for line in (src / f"{name}.jsonl").read_text(encoding="utf-8").splitlines():
             r = json.loads(line)
@@ -367,17 +373,17 @@ def ok(p, gold):
 
 
 class Pipeline:
-    def __init__(self, ced, lib, le_guard=False, policy="app", model_words=()):
+    def __init__(self, ced, lib, le_guard=False, policy="app", model_words=(), arbiter=None):
         self.ced, self.lib, self.le_guard = ced, lib, le_guard
-        self.policy, self.model_words = policy, set(model_words)
+        self.policy, self.model_words, self.arbiter = policy, set(model_words), arbiter
 
     def particle(self, t, i, pos):
         if pos not in PARTICLE:
             return False
         return not (self.le_guard and t[i] == "了" and i and t[i - 1] in "不得")
 
-    def resolve(self, t, words, poss, model):
-        """The app's reading of every character of t."""
+    def resolve(self, t, words, poss, model, probs=None):
+        """The app's reading of every character of t. probs: {(t, i): {reading: probability}} of the model."""
         out, lib, at = [None] * len(t), self.lib[t]["v"], 0
 
         def single(i, c, pos):
@@ -410,6 +416,12 @@ class Pipeline:
                     for k, c in enumerate(w):
                         m = model.get((t, at + k))
                         if m and m != r[k] and m in [x[0] for x in self.ced.get(c, [])]:
+                            out[at + k] = m
+                elif self.policy == "arbiter" and len(R) == 1 and probs:
+                    for k, c in enumerate(w):
+                        m, pr = model.get((t, at + k)), probs.get((t, at + k))
+                        if m and pr and m != r[k] and m in [x[0] for x in self.ced.get(c, [])] \
+                                and self.arbiter.model_wins(w, r[k], m, pr):
                             out[at + k] = m
             else:
                 for k, c in enumerate(w):
@@ -477,32 +489,50 @@ def part_score(a):
         model_words = [x.split("\t")[0] for x in lines[1:] if x.strip()]
     else:
         model_words = [w for w in mw.split(",") if w]
-    pipe = Pipeline(ced, lib, a.le_guard, a.dict_policy, model_words)
+    arbiter = None
+    if "arbiter" in (a.dict_policy, a.compare_policy):
+        from .arbiter import Arbiter
+        arbiter = Arbiter(a.arbiter)
+
+    def run(pipe, seg, model, pr):
+        cache, sc, got = {}, {"cpp": [0, 0], "other": [0, 0]}, []
+        for k, i, gold, _ in items:
+            t = texts[k]
+            if t not in seg or t not in lib:
+                got.append(None)
+                continue
+            if t not in cache:
+                cache[t] = pipe.resolve(t, *seg[t], model, pr)
+            p = with_rules(t, i, cache[t][i])
+            got.append(p)
+            g = "cpp" if len(cpp.get(t[i], ())) > 1 else "other"
+            sc[g][0] += ok(p, gold)
+            sc[g][1] += 1
+        return sc, got
+
+    pipe = Pipeline(ced, lib, a.le_guard, a.dict_policy, model_words, arbiter)
     preds, results = {}, {}
     for sname, seg in segs.items():
         for mname, model in models.items():
-            cache, sc, got = {}, {"cpp": [0, 0], "other": [0, 0]}, []
-            for k, i, gold, _ in items:
-                t = texts[k]
-                if t not in seg or t not in lib:
-                    got.append(None)
-                    continue
-                if t not in cache:
-                    cache[t] = pipe.resolve(t, *seg[t], model)
-                p = with_rules(t, i, cache[t][i])
-                got.append(p)
-                g = "cpp" if len(cpp.get(t[i], ())) > 1 else "other"
-                sc[g][0] += ok(p, gold)
-                sc[g][1] += 1
-            results[sname, mname] = sc
-            preds[sname, mname] = got
-
+            results[sname, mname], preds[sname, mname] = run(pipe, seg, model, probs.get(mname))
     seg_names = list(segs)
+    if a.compare_policy and a.baseline:  # the baseline's words read with another policy: a row of its own
+        s0 = a.baseline.partition("|")[0].strip()
+        if s0 in segs:
+            other = Pipeline(ced, lib, a.le_guard, a.compare_policy, model_words, arbiter)
+            row = f"{s0} ({ {'words': 'list', 'app': 'dictionary', 'model': 'model wins', 'arbiter': 'arbiter'}[a.compare_policy] })"
+            for mname, model in models.items():
+                results[row, mname], preds[row, mname] = run(other, segs[s0], model, probs.get(mname))
+            seg_names.append(row)
+            segs[row] = segs[s0]
     L = ["# Pinyin through the app's pipeline: LTP Small or own-nlp words", "",
          f"Test `{everyday.name}`" + (", 了 after 不/得 not forced to le5 (--le-guard)" if a.le_guard else ", the app's rules")
          + {"app": "", "words": f"; the model reads {len(model_words)} words character by character ({mw}): "
                               f"{' '.join(model_words[:40])}{' ...' if len(model_words) > 40 else ''}",
-            "model": "; the model's reading wins inside dictionary words too"}[a.dict_policy] + ".", "",
+            "model": "; the model's reading wins inside dictionary words too",
+            "arbiter": f"; a learned arbiter ({a.arbiter}) decides between dictionary and model in one-reading words"}[a.dict_policy]
+         + (f"; row \"({a.compare_policy})\": the baseline's words with --dict-policy {a.compare_policy}" if a.compare_policy else "")
+         + ".", "",
          f"{title}: {len({r[0] for r in items})} sentences, "
          f"{len(items)} labelled characters. CC-CEDICT sha256 {ced_hash[:16]}.", "",
          "Accuracy of the final reading. \"623\" = CPP's polyphones (the characters g2pW knows); \"other\" = the "
@@ -696,8 +726,11 @@ def main():
     ap.add_argument("--out", help="output folder (default build/pipeline)")
     ap.add_argument("--everyday", help="score: test file (default data/everyday.json.gz)")
     ap.add_argument("--le-guard", action="store_true", help="score: 了 after 不/得 is not forced to le5")
-    ap.add_argument("--dict-policy", choices=["app", "words", "model"], default="app",
+    ap.add_argument("--dict-policy", choices=["app", "words", "model", "arbiter"], default="app",
                     help="score: dictionary words against the model (see above)")
+    ap.add_argument("--compare-policy", choices=["app", "words", "model", "arbiter"],
+                    help="score: also read the baseline's words with this policy, as a row of its own")
+    ap.add_argument("--arbiter", default=str(ROOT / "data" / "arbiter.json"), help="score: the arbiter's data/arbiter.json")
     ap.add_argument("--model-words", help="score, --dict-policy words: comma-separated words, or a .tsv of onlp/mine_words.py")
     ap.add_argument("--name", default="", help="score: suffix of the report, errors and results files")
     ap.add_argument("--tests", default=TESTS, help="words, g2p, library: the test files whose sentences to cover")

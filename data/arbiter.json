@@ -1,0 +1,30 @@
+{
+  "features": [
+    "margin",
+    "wrong",
+    "seen"
+  ],
+  "bias": -3.0836424759196785,
+  "weights": [
+    0.38178100084359806,
+    0.6017384985834321,
+    0.6010622347424819
+  ],
+  "threshold": 0.5,
+  "l2": 1.0,
+  "stats": "data/arbiter_words.tsv",
+  "fitted_on": {
+    "dev": "arbiter_dev.json.gz",
+    "words": "words_jieba.json",
+    "model": "own-g2p-fine-v3b int8",
+    "decisions": 46,
+    "model_right": 32,
+    "cedict_sha256": "9d2d076eacdb4e28"
+  },
+  "dev_gain": {
+    "dictionary always (app)": 0,
+    "fixed list (words)": 24,
+    "model always (model)": 18,
+    "arbiter, out of fold": 23
+  }
+}
